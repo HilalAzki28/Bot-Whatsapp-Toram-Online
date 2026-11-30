@@ -45,7 +45,8 @@ try:
 except Exception:
     pass
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageSequence
+from neonize.utils.sticker import add_exif
 from datetime import datetime, timedelta, timezone
 import threading
 from contextlib import contextmanager
@@ -887,60 +888,400 @@ def handle_gemini_ai_command(client, message, prompt: str):
     client.reply_message(answer, message)
 
 
-def handle_sticker_command(client: NewClient, message: MessageEv):
-    """Membuat dan mengirimkan stiker WhatsApp dari gambar langsung atau gambar yang di-reply"""
-    target_msg = None
-    
-    # 1. Cek jika pesan saat ini langsung berisi gambar
-    if message.Message.HasField("imageMessage"):
-        target_msg = message.Message
-    # 2. Cek jika pesan balasan (reply) berisi gambar/stiker/viewonce
-    elif message.Message.HasField("extendedTextMessage") and message.Message.extendedTextMessage.HasField("contextInfo"):
-        ctx_info = message.Message.extendedTextMessage.contextInfo
-        if ctx_info.HasField("quotedMessage"):
-            q_msg = ctx_info.quotedMessage
-            if q_msg.HasField("imageMessage"):
-                target_msg = q_msg
-            elif q_msg.HasField("stickerMessage"):
-                target_msg = q_msg
-            elif q_msg.HasField("viewOnceMessage"):
-                target_msg = q_msg.viewOnceMessage.message
-            elif q_msg.HasField("viewOnceMessageV2"):
-                target_msg = q_msg.viewOnceMessageV2.message
+def find_target_media_message(message: MessageEv) -> tuple[pb.Message | None, str]:
+    """
+    Mencari sub-pesan media (image, video, gif, sticker, document) dari pesan langsung atau pesan balasan (reply).
+    Mendukung GIF, video pendek, gambar, dan stiker.
+    Mengembalikan (target_msg, media_hint).
+    """
+    if not message or not message.Message:
+        return None, ""
 
+    unwrapped_curr = deep_unwrap_message(message.Message)
+
+    # 1. Cek langsung di pesan saat ini (misal kirim media dengan caption ,s)
+    for cand in [message.Message, unwrapped_curr]:
+        if not cand:
+            continue
+        if cand.HasField("imageMessage"):
+            return cand, "image"
+        if cand.HasField("videoMessage"):
+            return cand, "video"
+        if cand.HasField("stickerMessage"):
+            return cand, "sticker"
+        if cand.HasField("documentMessage"):
+            doc = cand.documentMessage
+            mime = (doc.mimetype or "").lower()
+            if mime.startswith("image/") or mime.startswith("video/") or "gif" in mime:
+                return cand, "document"
+
+    # 2. Cek pesan balasan (reply / quote)
+    ctx_info = None
+    if message.Message.HasField("extendedTextMessage") and message.Message.extendedTextMessage.HasField("contextInfo"):
+        ctx_info = message.Message.extendedTextMessage.contextInfo
+    elif unwrapped_curr and unwrapped_curr.HasField("extendedTextMessage") and unwrapped_curr.extendedTextMessage.HasField("contextInfo"):
+        ctx_info = unwrapped_curr.extendedTextMessage.contextInfo
+
+    if ctx_info and ctx_info.HasField("quotedMessage"):
+        q_raw = ctx_info.quotedMessage
+        q_unwrapped = deep_unwrap_message(q_raw)
+        for cand in [q_raw, q_unwrapped]:
+            if not cand:
+                continue
+            if cand.HasField("imageMessage"):
+                return cand, "image"
+            if cand.HasField("videoMessage"):
+                return cand, "video"
+            if cand.HasField("stickerMessage"):
+                return cand, "sticker"
+            if cand.HasField("documentMessage"):
+                doc = cand.documentMessage
+                mime = (doc.mimetype or "").lower()
+                if mime.startswith("image/") or mime.startswith("video/") or "gif" in mime:
+                    return cand, "document"
+
+        # 3. Fallback jika quotedMessage hanya stub (misal view once atau quote WhatsApp yang directPath kosong)
+        stanza_id = ctx_info.stanzaID if hasattr(ctx_info, "stanzaID") else getattr(ctx_info, "stanzaId", "")
+        if stanza_id:
+            chat_jid = message.Info.MessageSource.Chat
+            chat_jid_str = f"{chat_jid.User}@{chat_jid.Server}" if chat_jid else ""
+            cached_list = GROUP_MESSAGE_CACHE.get(chat_jid_str, [])
+            for entry in cached_list:
+                if entry.get("id") == stanza_id:
+                    cand_cached = entry.get("media_msg") or entry.get("raw_message")
+                    if cand_cached:
+                        unw_c = deep_unwrap_message(cand_cached)
+                        for c in [cand_cached, unw_c]:
+                            if c.HasField("imageMessage"):
+                                return c, "image"
+                            if c.HasField("videoMessage"):
+                                return c, "video"
+                            if c.HasField("stickerMessage"):
+                                return c, "sticker"
+                            if c.HasField("documentMessage"):
+                                return c, "document"
+
+    return None, ""
+
+
+def convert_media_to_sticker(media_bytes: bytes, packname: str = "SunKSenK Bot", author: str = "Toram Online WA Bot") -> tuple[bytes | None, bool]:
+    """
+    Mengonversi gambar statis, animasi GIF, atau video pendek menjadi stiker WebP 512x512 standar WhatsApp.
+    Mengembalikan (webp_bytes, is_animated).
+    """
+    if not media_bytes:
+        return None, False
+
+    # 1. Coba menggunakan Pillow (untuk gambar statis JPG/PNG/WebP atau animasi GIF/WebP)
+    try:
+        img = Image.open(io.BytesIO(media_bytes))
+        is_anim = getattr(img, 'is_animated', False) and getattr(img, 'n_frames', 1) > 1
+        if is_anim:
+            frames = []
+            durations = []
+            step = 1
+            if img.n_frames > 60:
+                step = max(1, img.n_frames // 40)
+            for i in range(0, img.n_frames, step):
+                img.seek(i)
+                f = img.convert("RGBA")
+                f.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+                offset = ((512 - f.width) // 2, (512 - f.height) // 2)
+                canvas.paste(f, offset)
+                frames.append(canvas)
+                d = img.info.get('duration', 100) * step
+                durations.append(max(20, d))
+                if len(frames) >= 50:
+                    break
+
+            if len(frames) > 1:
+                out_io = io.BytesIO()
+                frames[0].save(
+                    out_io,
+                    format="WEBP",
+                    save_all=True,
+                    append_images=frames[1:],
+                    duration=durations[0] if len(set(durations)) == 1 else durations,
+                    loop=0,
+                    quality=60,
+                    method=4,
+                    exif=add_exif(author, packname)
+                )
+                webp_data = out_io.getvalue()
+                # Jika ukuran stiker melebihi batas WhatsApp (950 KB), kurangi frame & kompresi
+                if len(webp_data) > 950000:
+                    half_frames = frames[::2]
+                    if len(half_frames) > 1:
+                        out_io = io.BytesIO()
+                        half_frames[0].save(
+                            out_io,
+                            format="WEBP",
+                            save_all=True,
+                            append_images=half_frames[1:],
+                            duration=durations[0] * 2,
+                            loop=0,
+                            quality=35,
+                            method=3,
+                            exif=add_exif(author, packname)
+                        )
+                        webp_data = out_io.getvalue()
+                return webp_data, True
+        else:
+            f = img.convert("RGBA")
+            f.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+            offset = ((512 - f.width) // 2, (512 - f.height) // 2)
+            canvas.paste(f, offset)
+            out_io = io.BytesIO()
+            canvas.save(out_io, format="WEBP", exif=add_exif(author, packname))
+            return out_io.getvalue(), False
+    except Exception:
+        # Bukan gambar statis/GIF biasa (kemungkinan video mp4/webm/mov)
+        pass
+
+    # 2. Coba menggunakan FFmpeg (untuk video MP4/WebM atau GIF kompleks)
+    in_file = None
+    out_file = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+            tf.write(media_bytes)
+            in_file = tf.name
+        out_file = in_file + ".webp"
+
+        cmd = [
+            "ffmpeg", "-y", "-i", in_file,
+            "-t", "6",
+            "-vf", "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000,fps=15",
+            "-c:v", "libwebp",
+            "-lossless", "0",
+            "-q:v", "45",
+            "-loop", "0",
+            "-an", "-vsync", "0",
+            out_file
+        ]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        if os.path.exists(out_file) and os.path.getsize(out_file) > 0:
+            with open(out_file, "rb") as rf:
+                raw_webp = rf.read()
+            # Coba tambahkan EXIF metadata stiker menggunakan Pillow
+            try:
+                anim_img = Image.open(io.BytesIO(raw_webp))
+                frames_out = [f.copy() for f in ImageSequence.Iterator(anim_img)]
+                dur = anim_img.info.get('duration', 66)
+                buf_exif = io.BytesIO()
+                frames_out[0].save(
+                    buf_exif,
+                    format='WEBP',
+                    save_all=True,
+                    append_images=frames_out[1:],
+                    duration=dur,
+                    loop=0,
+                    exif=add_exif(author, packname)
+                )
+                return buf_exif.getvalue(), True
+            except Exception:
+                return raw_webp, True
+    except Exception as e:
+        logging.error(f"Gagal konversi stiker video via FFmpeg: {e}")
+    finally:
+        for p in [in_file, out_file]:
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+    return None, False
+
+
+def handle_sticker_command(client: NewClient, message: MessageEv):
+    """Membuat dan mengirimkan stiker WhatsApp dari gambar langsung, GIF animasi, atau video (langsung atau reply)"""
+    target_msg, media_hint = find_target_media_message(message)
     if not target_msg:
-        client.reply_message("Peringatan: *Cara Membuat Stiker:*\n\n1. Kirim gambar dengan caption `,s` atau `,sticker`\n2. Atau *reply/balas* pesan gambar dengan ketik `,s` atau `,sticker`", message)
+        client.reply_message(
+            "Peringatan: *Cara Membuat Stiker:*\n\n"
+            "1. Kirim gambar/GIF/video dengan caption `,s` atau `,sticker`\n"
+            "2. Atau *reply/balas* pesan gambar/GIF/video dengan ketik `,s` atau `,sticker`",
+            message
+        )
         return
 
     try:
-        media_bytes = client.download_any(target_msg)
+        media_bytes, errors = download_media_helper(client, target_msg)
         if not media_bytes:
-            client.reply_message("Gagal: Gagal mengunduh gambar. Silakan coba kirim ulang gambarnya.", message)
+            client.reply_message(
+                f"Gagal: Gagal mengunduh media untuk stiker. Detail: {'; '.join(errors) if errors else 'no data'}",
+                message
+            )
             return
 
-        # Konversi gambar ke WebP 512x512 transparan untuk stiker WhatsApp
-        img = Image.open(io.BytesIO(media_bytes)).convert("RGBA")
-        img.thumbnail((512, 512), Image.Resampling.LANCZOS)
-        
-        canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
-        offset = ((512 - img.width) // 2, (512 - img.height) // 2)
-        canvas.paste(img, offset)
+        sticker_bytes, is_anim = convert_media_to_sticker(
+            media_bytes,
+            packname="SunKSenK Bot",
+            author="Toram Online WA Bot"
+        )
+        if not sticker_bytes:
+            client.reply_message("Gagal: Gagal memproses format media menjadi stiker. Pastikan format media berupa gambar, GIF, atau video pendek yang valid.", message)
+            return
 
-        output = io.BytesIO()
-        canvas.save(output, format="WEBP")
-        sticker_bytes = output.getvalue()
-
-        # Kirim stiker ke chat
+        # Kirim stiker ke chat (gunakan passthrough=True agar stiker yang sudah kita format tidak dirusak)
         client.send_sticker(
             to=message.Info.MessageSource.Chat,
             file=sticker_bytes,
             quoted=message,
             packname="SunKSenK Bot",
-            name="Toram Online WA Bot"
+            name="Toram Online WA Bot",
+            passthrough=True
         )
     except Exception as e:
         logging.error(f"Error saat membuat sticker: {e}")
         client.reply_message(f"Gagal: Gagal membuat stiker. Detail: {e}", message)
+
+
+def handle_sound_sticker_command(client: NewClient, message: MessageEv):
+    """Membuat dan mengirimkan stiker bersuara (Sound Sticker WhatsApp) dari video pendek yang memiliki audio"""
+    target_msg, media_hint = find_target_media_message(message)
+    if not target_msg:
+        client.reply_message(
+            "Peringatan: *Cara Membuat Stiker Bersuara (Sound Sticker):*\n\n"
+            "1. Kirim video pendek dengan caption `,ssound` atau `,stikersuara`\n"
+            "2. Atau *reply/balas* video dengan ketik `,ssound` atau `,stikersuara`\n\n"
+            "_Tips: WhatsApp Sound Sticker dapat berbunyi saat stiker diketuk di aplikasi WhatsApp terbaru._",
+            message
+        )
+        return
+
+    try:
+        media_bytes, errors = download_media_helper(client, target_msg)
+        if not media_bytes:
+            client.reply_message(
+                f"Gagal: Gagal mengunduh video untuk stiker bersuara. Detail: {'; '.join(errors) if errors else 'no data'}",
+                message
+            )
+            return
+
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+            tf.write(media_bytes)
+            in_video = tf.name
+
+        out_webp = in_video + ".webp"
+        out_ogg = in_video + ".ogg"
+
+        try:
+            # 1. Konversi visual ke WebP animasi 512x512
+            cmd_webp = [
+                "ffmpeg", "-y", "-i", in_video,
+                "-t", "6",
+                "-vf", "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000,fps=15",
+                "-c:v", "libwebp",
+                "-lossless", "0",
+                "-q:v", "45",
+                "-loop", "0",
+                "-an", "-vsync", "0",
+                out_webp
+            ]
+            subprocess.run(cmd_webp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+
+            # 2. Ekstrak audio ke format WhatsApp OGG Opus
+            cmd_audio = [
+                "ffmpeg", "-y", "-i", in_video,
+                "-t", "6",
+                "-vn",
+                "-c:a", "libopus",
+                "-b:a", "48k",
+                "-ar", "48000",
+                "-ac", "1",
+                out_ogg
+            ]
+            subprocess.run(cmd_audio, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+
+            if not os.path.exists(out_webp) or os.path.getsize(out_webp) == 0:
+                client.reply_message("Gagal: Gagal mengonversi video menjadi stiker animasi. Pastikan video valid dan berdurasi pendek.", message)
+                return
+
+            with open(out_webp, "rb") as wf:
+                webp_bytes = wf.read()
+
+            try:
+                anim_img = Image.open(io.BytesIO(webp_bytes))
+                frames_out = [f.copy() for f in ImageSequence.Iterator(anim_img)]
+                dur = anim_img.info.get('duration', 66)
+                buf_exif = io.BytesIO()
+                frames_out[0].save(
+                    buf_exif,
+                    format='WEBP',
+                    save_all=True,
+                    append_images=frames_out[1:],
+                    duration=dur,
+                    loop=0,
+                    exif=add_exif("Toram Online WA Bot", "SunKSenK Sound Sticker")
+                )
+                webp_bytes = buf_exif.getvalue()
+            except Exception:
+                pass
+
+            has_audio = os.path.exists(out_ogg) and os.path.getsize(out_ogg) > 200
+
+            if not has_audio:
+                # Video tidak memiliki track audio -> kirim sebagai stiker animasi biasa
+                client.send_sticker(
+                    to=message.Info.MessageSource.Chat,
+                    file=webp_bytes,
+                    quoted=message,
+                    packname="SunKSenK Bot",
+                    name="Toram Online WA Bot",
+                    passthrough=True
+                )
+                return
+
+            with open(out_ogg, "rb") as af:
+                ogg_bytes = af.read()
+
+            # Upload media ke server WhatsApp
+            upload_sticker = client.upload(webp_bytes, MediaType.MediaImage)
+            upload_audio = client.upload(ogg_bytes, MediaType.MediaAudio)
+
+            # Rangkai pesan StickerMessage dengan audioMessage
+            sticker_pb = pb.StickerMessage(
+                URL=upload_sticker.url,
+                directPath=upload_sticker.DirectPath,
+                fileEncSHA256=upload_sticker.FileEncSHA256,
+                fileLength=upload_sticker.FileLength,
+                fileSHA256=upload_sticker.FileSHA256,
+                mediaKey=upload_sticker.MediaKey,
+                mimetype="image/webp",
+                isAnimated=True,
+                audioMessage=pb.AudioMessage(
+                    URL=upload_audio.url,
+                    directPath=upload_audio.DirectPath,
+                    fileEncSHA256=upload_audio.FileEncSHA256,
+                    fileLength=upload_audio.FileLength,
+                    fileSHA256=upload_audio.FileSHA256,
+                    mediaKey=upload_audio.MediaKey,
+                    mimetype="audio/ogg; codecs=opus",
+                    seconds=min(6, max(1, int(len(ogg_bytes) / 6000))),
+                    PTT=False
+                )
+            )
+
+            out_msg = pb.Message(stickerMessage=sticker_pb)
+            try:
+                out_msg.stickerMessage.contextInfo.CopyFrom(client._make_quoted_message(message.Message))
+            except Exception:
+                pass
+
+            client.send_message(message.Info.MessageSource.Chat, out_msg)
+
+        finally:
+            for p in [in_video, out_webp, out_ogg]:
+                if p and os.path.exists(p):
+                    try: os.remove(p)
+                    except Exception: pass
+
+    except Exception as e:
+        logging.error(f"Error saat membuat sound sticker: {e}")
+        client.reply_message(f"Gagal: Gagal membuat stiker bersuara. Detail: {e}", message)
 
 
 def _wrap_meme_text(text: str, font: ImageFont.FreeTypeFont, max_width: int, draw: ImageDraw.ImageDraw) -> list[str]:
@@ -1105,30 +1446,16 @@ def handle_setmeme_command(client: NewClient, message: MessageEv, text_prompt: s
         top_text = ""
         bottom_text = text_prompt
 
-    target_msg = None
-    if message.Message.HasField("imageMessage"):
-        target_msg = message.Message
-    elif message.Message.HasField("extendedTextMessage") and message.Message.extendedTextMessage.HasField("contextInfo"):
-        ctx_info = message.Message.extendedTextMessage.contextInfo
-        if ctx_info.HasField("quotedMessage"):
-            q_msg = ctx_info.quotedMessage
-            if q_msg.HasField("imageMessage"):
-                target_msg = q_msg
-            elif q_msg.HasField("stickerMessage"):
-                target_msg = q_msg
-            elif q_msg.HasField("viewOnceMessage"):
-                target_msg = q_msg.viewOnceMessage.message
-            elif q_msg.HasField("viewOnceMessageV2"):
-                target_msg = q_msg.viewOnceMessageV2.message
+    target_msg, media_hint = find_target_media_message(message)
 
     if not target_msg:
         client.reply_message("Peringatan: Silakan kirim gambar dengan caption perintah `,setmeme <teks>` ATAU balas (reply) gambar yang ingin dijadikan stiker meme!", message)
         return
 
     try:
-        media_bytes = client.download_any(target_msg)
+        media_bytes, errors = download_media_helper(client, target_msg)
         if not media_bytes:
-            client.reply_message("Gagal: Gagal mengunduh gambar. Silakan coba kirim ulang gambarnya.", message)
+            client.reply_message(f"Gagal: Gagal mengunduh gambar. Detail: {'; '.join(errors) if errors else 'no data'}", message)
             return
 
         # Buka gambar dan lukis teks meme langsung ke kanvas stiker 512x512
@@ -1136,7 +1463,7 @@ def handle_setmeme_command(client: NewClient, message: MessageEv, text_prompt: s
         canvas = draw_meme_text(base_img, top_text, bottom_text)
 
         output = io.BytesIO()
-        canvas.save(output, format="WEBP")
+        canvas.save(output, format="WEBP", exif=add_exif("Meme Sticker", "SunKSenK Bot"))
         sticker_bytes = output.getvalue()
 
         # Kirim stiker meme ke chat
@@ -1145,7 +1472,8 @@ def handle_setmeme_command(client: NewClient, message: MessageEv, text_prompt: s
             file=sticker_bytes,
             quoted=message,
             packname="SunKSenK Bot",
-            name="Meme Sticker"
+            name="Meme Sticker",
+            passthrough=True
         )
     except Exception as e:
         logging.error(f"Error saat membuat meme sticker: {e}")
@@ -6758,8 +7086,11 @@ def on_message(client: NewClient, message: MessageEv):
         query = msg_text[len(",gemini"):].strip()
         handle_gemini_ai_command(client, message, query)
 
-    elif lower_text == ",s" or lower_text == ",sticker":
+    elif lower_text in [",s", ",sticker", ",stiker"]:
         handle_sticker_command(client, message)
+
+    elif lower_text in [",ssound", ",stikersuara", ",sa", ",soundsticker"]:
+        handle_sound_sticker_command(client, message)
 
     elif lower_text == ",setmeme" or lower_text.startswith(",setmeme "):
         query = msg_text[len(",setmeme"):].strip()

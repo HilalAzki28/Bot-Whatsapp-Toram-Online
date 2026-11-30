@@ -17,7 +17,8 @@ def get_menu_text(sender_name: str) -> str:
         f"- ,ig <link> -> unduh video Instagram Reels\n"
 
         f"- ,music <judul> -> cari & unduh musik/lagu\n"
-        f"- ,s / ,sticker -> buat stiker dari gambar\n"
+        f"- ,s / ,sticker -> buat stiker dari gambar/GIF/video\n"
+        f"- ,ssound / ,stikersuara -> buat stiker bersuara dari video\n"
         f"- ,setmeme <teks> -> buat stiker meme berteks\n"
         f"- ,ai <tanya> -> Gemini AI Assistant\n"
         f"- ,gemini <tanya> -> Gemini AI Assistant\n"
