@@ -757,6 +757,9 @@ def save_group_messages_cache(cache_dict: dict):
 
 GROUP_MESSAGE_CACHE = load_group_messages_cache()
 
+# Sesi interaktif pembuatan stiker bersuara (Sound Sticker) berpasangan (GIF + Audio)
+SOUND_STICKER_SESSIONS = {}
+
 def clear_chat_history_cache():
     """Menghapus memory cache dan file cache riwayat pesan grup (group_messages_cache.json) pada sisi bot"""
     try:
@@ -909,11 +912,15 @@ def find_target_media_message(message: MessageEv) -> tuple[pb.Message | None, st
             return cand, "video"
         if cand.HasField("stickerMessage"):
             return cand, "sticker"
+        if cand.HasField("audioMessage"):
+            return cand, "audio"
         if cand.HasField("documentMessage"):
             doc = cand.documentMessage
             mime = (doc.mimetype or "").lower()
             if mime.startswith("image/") or mime.startswith("video/") or "gif" in mime:
                 return cand, "document"
+            if mime.startswith("audio/"):
+                return cand, "audio"
 
     # 2. Cek pesan balasan (reply / quote)
     ctx_info = None
@@ -934,11 +941,15 @@ def find_target_media_message(message: MessageEv) -> tuple[pb.Message | None, st
                 return cand, "video"
             if cand.HasField("stickerMessage"):
                 return cand, "sticker"
+            if cand.HasField("audioMessage"):
+                return cand, "audio"
             if cand.HasField("documentMessage"):
                 doc = cand.documentMessage
                 mime = (doc.mimetype or "").lower()
                 if mime.startswith("image/") or mime.startswith("video/") or "gif" in mime:
                     return cand, "document"
+                if mime.startswith("audio/"):
+                    return cand, "audio"
 
         # 3. Fallback jika quotedMessage hanya stub (misal view once atau quote WhatsApp yang directPath kosong)
         stanza_id = ctx_info.stanzaID if hasattr(ctx_info, "stanzaID") else getattr(ctx_info, "stanzaId", "")
@@ -958,6 +969,8 @@ def find_target_media_message(message: MessageEv) -> tuple[pb.Message | None, st
                                 return c, "video"
                             if c.HasField("stickerMessage"):
                                 return c, "sticker"
+                            if c.HasField("audioMessage"):
+                                return c, "audio"
                             if c.HasField("documentMessage"):
                                 return c, "document"
 
@@ -1139,14 +1152,223 @@ def handle_sticker_command(client: NewClient, message: MessageEv):
         client.reply_message(f"Gagal: Gagal membuat stiker. Detail: {e}", message)
 
 
+def convert_to_whatsapp_ogg(audio_bytes: bytes, max_duration: int = 10) -> tuple[bytes | None, int]:
+    """
+    Mengonversi audio (mp3, wav, m4a, ogg, ptt) menjadi format WhatsApp OGG Opus mono 48kHz.
+    Mengembalikan (ogg_bytes, duration_seconds).
+    """
+    if not audio_bytes:
+        return None, 0
+    in_file = None
+    out_file = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".tmp", delete=False) as tf:
+            tf.write(audio_bytes)
+            in_file = tf.name
+        out_file = in_file + ".ogg"
+
+        cmd = [
+            "ffmpeg", "-y", "-i", in_file,
+            "-t", str(max_duration),
+            "-vn",
+            "-c:a", "libopus",
+            "-b:a", "48k",
+            "-ar", "48000",
+            "-ac", "1",
+            out_file
+        ]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        if os.path.exists(out_file) and os.path.getsize(out_file) > 100:
+            with open(out_file, "rb") as rf:
+                ogg_data = rf.read()
+            dur = max(1, min(max_duration, int(len(ogg_data) / 6000)))
+            return ogg_data, dur
+    except Exception as e:
+        logging.error(f"Error convert_to_whatsapp_ogg: {e}")
+    finally:
+        for p in [in_file, out_file]:
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+    return None, 0
+
+
+def send_sound_sticker(client: NewClient, chat_jid, webp_bytes: bytes, ogg_bytes: bytes, duration: int = 3, quoted_msg: pb.Message = None):
+    """Mengunggah dan mengirimkan Sound Sticker (Stiker Bersuara) ke chat WhatsApp"""
+    upload_sticker = client.upload(webp_bytes, MediaType.MediaImage)
+    upload_audio = client.upload(ogg_bytes, MediaType.MediaAudio)
+
+    sticker_pb = pb.StickerMessage(
+        URL=upload_sticker.url,
+        directPath=upload_sticker.DirectPath,
+        fileEncSHA256=upload_sticker.FileEncSHA256,
+        fileLength=upload_sticker.FileLength,
+        fileSHA256=upload_sticker.FileSHA256,
+        mediaKey=upload_sticker.MediaKey,
+        mimetype="image/webp",
+        isAnimated=True,
+        audioMessage=pb.AudioMessage(
+            URL=upload_audio.url,
+            directPath=upload_audio.DirectPath,
+            fileEncSHA256=upload_audio.FileEncSHA256,
+            fileLength=upload_audio.FileLength,
+            fileSHA256=upload_audio.FileSHA256,
+            mediaKey=upload_audio.MediaKey,
+            mimetype="audio/ogg; codecs=opus",
+            seconds=max(1, int(duration)),
+            PTT=False
+        )
+    )
+
+    out_msg = pb.Message(stickerMessage=sticker_pb)
+    if quoted_msg:
+        try:
+            out_msg.stickerMessage.contextInfo.CopyFrom(client._make_quoted_message(quoted_msg))
+        except Exception:
+            pass
+
+    client.send_message(chat_jid, out_msg)
+
+
+def handle_sound_sticker_session(client: NewClient, message: MessageEv, session_key: str) -> bool:
+    """Menangani kelanjutan sesi pembuatan stiker bersuara (menerima audio pelengkap atau visual pelengkap)"""
+    session = SOUND_STICKER_SESSIONS.get(session_key)
+    if not session:
+        return False
+
+    # Cek kadaluarsa (5 menit)
+    if time.time() - session.get("timestamp", 0) > 300:
+        SOUND_STICKER_SESSIONS.pop(session_key, None)
+        return False
+
+    unwrapped_m = deep_unwrap_message(message.Message)
+
+    # Cek apakah pengguna membatalkan
+    raw_text = extract_text(message).strip().lower()
+    if raw_text in [",batal", ",cancel", "batal", "cancel"]:
+        SOUND_STICKER_SESSIONS.pop(session_key, None)
+        client.reply_message("Sesi pembuatan stiker bersuara telah dibatalkan.", message)
+        return True
+
+    mode = session.get("mode")
+
+    if mode == "waiting_audio":
+        # Pengguna sedang diminta mengirimkan Audio / VN
+        is_audio = False
+        target_audio_msg = None
+        for cand in [message.Message, unwrapped_m]:
+            if not cand:
+                continue
+            if cand.HasField("audioMessage"):
+                is_audio = True
+                target_audio_msg = cand
+                break
+            if cand.HasField("documentMessage"):
+                m_type = (cand.documentMessage.mimetype or "").lower()
+                if m_type.startswith("audio/"):
+                    is_audio = True
+                    target_audio_msg = cand
+                    break
+
+        if not is_audio:
+            ctx_info = None
+            if message.Message.HasField("extendedTextMessage") and message.Message.extendedTextMessage.HasField("contextInfo"):
+                ctx_info = message.Message.extendedTextMessage.contextInfo
+            elif unwrapped_m and unwrapped_m.HasField("extendedTextMessage") and unwrapped_m.extendedTextMessage.HasField("contextInfo"):
+                ctx_info = unwrapped_m.extendedTextMessage.contextInfo
+            if ctx_info and ctx_info.HasField("quotedMessage"):
+                q_unw = deep_unwrap_message(ctx_info.quotedMessage)
+                for cand in [ctx_info.quotedMessage, q_unw]:
+                    if cand and (cand.HasField("audioMessage") or (cand.HasField("documentMessage") and (cand.documentMessage.mimetype or "").lower().startswith("audio/"))):
+                        is_audio = True
+                        target_audio_msg = cand
+                        break
+
+        if not is_audio or not target_audio_msg:
+            return False
+
+        try:
+            client.reply_message("Sedang memproses audio dan menggabungkan dengan stiker... Mohon tunggu sebentar.", message)
+            audio_bytes, errors = download_media_helper(client, target_audio_msg)
+            if not audio_bytes:
+                client.reply_message(f"Gagal mengunduh audio. Detail: {'; '.join(errors) if errors else 'no data'}", message)
+                return True
+
+            ogg_bytes, duration = convert_to_whatsapp_ogg(audio_bytes, max_duration=10)
+            if not ogg_bytes:
+                client.reply_message("Gagal mengonversi audio ke format WhatsApp OGG Opus.", message)
+                return True
+
+            webp_bytes = session["webp_bytes"]
+            chat_jid = message.Info.MessageSource.Chat
+            send_sound_sticker(client, chat_jid, webp_bytes, ogg_bytes, duration, message.Message)
+            SOUND_STICKER_SESSIONS.pop(session_key, None)
+            return True
+        except Exception as e:
+            logging.error(f"Error proses sound sticker session (waiting_audio): {e}")
+            client.reply_message(f"Gagal menggabungkan stiker bersuara: {e}", message)
+            SOUND_STICKER_SESSIONS.pop(session_key, None)
+            return True
+
+    elif mode == "waiting_visual":
+        # Pengguna sedang diminta mengirimkan Visual (GIF/Stiker/Gambar/Video)
+        target_visual, media_hint = find_target_media_message(message)
+        if not target_visual or media_hint == "audio":
+            return False
+
+        try:
+            client.reply_message("Sedang memproses visual stiker dan menggabungkan dengan audio... Mohon tunggu sebentar.", message)
+            media_bytes, errors = download_media_helper(client, target_visual)
+            if not media_bytes:
+                client.reply_message(f"Gagal mengunduh visual. Detail: {'; '.join(errors) if errors else 'no data'}", message)
+                return True
+
+            webp_bytes, is_anim = convert_media_to_sticker(media_bytes, packname="SunKSenK Bot", author="Toram Online WA Bot")
+            if not webp_bytes:
+                client.reply_message("Gagal memproses visual menjadi stiker. Pastikan format berupa GIF, gambar, atau video pendek.", message)
+                return True
+
+            ogg_bytes = session["ogg_bytes"]
+            duration = session.get("duration", 3)
+            chat_jid = message.Info.MessageSource.Chat
+            send_sound_sticker(client, chat_jid, webp_bytes, ogg_bytes, duration, message.Message)
+            SOUND_STICKER_SESSIONS.pop(session_key, None)
+            return True
+        except Exception as e:
+            logging.error(f"Error proses sound sticker session (waiting_visual): {e}")
+            client.reply_message(f"Gagal menggabungkan stiker bersuara: {e}", message)
+            SOUND_STICKER_SESSIONS.pop(session_key, None)
+            return True
+
+    return False
+
+
 def handle_sound_sticker_command(client: NewClient, message: MessageEv):
-    """Membuat dan mengirimkan stiker bersuara (Sound Sticker WhatsApp) dari video pendek yang memiliki audio"""
+    """
+    Membuat dan mengirimkan stiker bersuara (Sound Sticker WhatsApp).
+    - Jika me-reply/mengirim video yang sudah memiliki audio: langsung konversi jadi stiker bersuara.
+    - Jika me-reply/mengirim GIF/stiker/gambar (tanpa audio): simpan visual dan minta audio/VN pelengkap.
+    - Jika me-reply Audio/VN: simpan audio dan minta GIF/stiker/gambar pelengkap.
+    """
+    chat_jid = message.Info.MessageSource.Chat
+    chat_jid_str = f"{chat_jid.User}@{chat_jid.Server}"
+    sender_user = ""
+    if message.Info.MessageSource.Sender and message.Info.MessageSource.Sender.User:
+        sender_user = message.Info.MessageSource.Sender.User
+    elif message.Info.MessageSource.Chat and message.Info.MessageSource.Chat.User:
+        sender_user = message.Info.MessageSource.Chat.User
+    clean_sender = sender_user.split('.')[0].split(':')[0].split('@')[0]
+    session_key = f"{chat_jid_str}:{clean_sender}"
+
     target_msg, media_hint = find_target_media_message(message)
     if not target_msg:
         client.reply_message(
             "Peringatan: *Cara Membuat Stiker Bersuara (Sound Sticker):*\n\n"
-            "1. Kirim video pendek dengan caption `,ssound` atau `,stikersuara`\n"
-            "2. Atau *reply/balas* video dengan ketik `,ssound` atau `,stikersuara`\n\n"
+            "• *Opsi 1 (Dari GIF/Gambar):* Balas (reply) GIF atau gambar dengan `,ssound`, lalu kirim pesan suaranya (VN/Audio).\n"
+            "• *Opsi 2 (Dari Video):* Kirim/balas video bersuara (1–6 detik) dengan `,ssound`.\n"
+            "• *Opsi 3 (Dari Audio):* Balas pesan suara (VN/Audio) dengan `,ssound`, lalu kirim GIF atau gambarnya.\n\n"
             "_Tips: WhatsApp Sound Sticker dapat berbunyi saat stiker diketuk di aplikasi WhatsApp terbaru._",
             message
         )
@@ -1155,133 +1377,130 @@ def handle_sound_sticker_command(client: NewClient, message: MessageEv):
     try:
         media_bytes, errors = download_media_helper(client, target_msg)
         if not media_bytes:
+            client.reply_message(f"Gagal: Gagal mengunduh media. Detail: {'; '.join(errors) if errors else 'no data'}", message)
+            return
+
+        # Case 1: Target adalah Audio / Voice Note
+        if media_hint == "audio" or target_msg.HasField("audioMessage"):
+            ogg_bytes, duration = convert_to_whatsapp_ogg(media_bytes, max_duration=10)
+            if not ogg_bytes:
+                client.reply_message("Gagal mengonversi audio ke format WhatsApp OGG Opus.", message)
+                return
+            SOUND_STICKER_SESSIONS[session_key] = {
+                "mode": "waiting_visual",
+                "ogg_bytes": ogg_bytes,
+                "duration": duration,
+                "timestamp": time.time()
+            }
             client.reply_message(
-                f"Gagal: Gagal mengunduh video untuk stiker bersuara. Detail: {'; '.join(errors) if errors else 'no data'}",
+                "Audio / Voice Note berhasil disimpan!\n\n"
+                "Sekarang silakan *kirim* atau *balas* GIF, Stiker, atau Gambar yang ingin dipasangkan dengan suara ini.\n\n"
+                "_(Ketik `,batal` untuk membatalkan sesi ini)_",
                 message
             )
             return
 
-        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
-            tf.write(media_bytes)
-            in_video = tf.name
-
-        out_webp = in_video + ".webp"
-        out_ogg = in_video + ".ogg"
-
-        try:
-            # 1. Konversi visual ke WebP animasi 512x512
-            cmd_webp = [
-                "ffmpeg", "-y", "-i", in_video,
-                "-t", "6",
-                "-vf", "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000,fps=15",
-                "-c:v", "libwebp",
-                "-lossless", "0",
-                "-q:v", "45",
-                "-loop", "0",
-                "-an", "-vsync", "0",
-                out_webp
-            ]
-            subprocess.run(cmd_webp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-
-            # 2. Ekstrak audio ke format WhatsApp OGG Opus
-            cmd_audio = [
-                "ffmpeg", "-y", "-i", in_video,
-                "-t", "6",
-                "-vn",
-                "-c:a", "libopus",
-                "-b:a", "48k",
-                "-ar", "48000",
-                "-ac", "1",
-                out_ogg
-            ]
-            subprocess.run(cmd_audio, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-
-            if not os.path.exists(out_webp) or os.path.getsize(out_webp) == 0:
-                client.reply_message("Gagal: Gagal mengonversi video menjadi stiker animasi. Pastikan video valid dan berdurasi pendek.", message)
-                return
-
-            with open(out_webp, "rb") as wf:
-                webp_bytes = wf.read()
-
+        # Case 2: Target adalah Video
+        if media_hint == "video" or target_msg.HasField("videoMessage"):
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+                tf.write(media_bytes)
+                in_video = tf.name
+            out_webp = in_video + ".webp"
+            out_ogg = in_video + ".ogg"
             try:
-                anim_img = Image.open(io.BytesIO(webp_bytes))
-                frames_out = [f.copy() for f in ImageSequence.Iterator(anim_img)]
-                dur = anim_img.info.get('duration', 66)
-                buf_exif = io.BytesIO()
-                frames_out[0].save(
-                    buf_exif,
-                    format='WEBP',
-                    save_all=True,
-                    append_images=frames_out[1:],
-                    duration=dur,
-                    loop=0,
-                    exif=add_exif("Toram Online WA Bot", "SunKSenK Sound Sticker")
-                )
-                webp_bytes = buf_exif.getvalue()
-            except Exception:
-                pass
+                # Cek apakah video memiliki audio
+                cmd_audio = [
+                    "ffmpeg", "-y", "-i", in_video,
+                    "-t", "6", "-vn", "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1",
+                    out_ogg
+                ]
+                subprocess.run(cmd_audio, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                has_audio = os.path.exists(out_ogg) and os.path.getsize(out_ogg) > 200
 
-            has_audio = os.path.exists(out_ogg) and os.path.getsize(out_ogg) > 200
+                cmd_webp = [
+                    "ffmpeg", "-y", "-i", in_video,
+                    "-t", "6",
+                    "-vf", "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000,fps=15",
+                    "-c:v", "libwebp", "-lossless", "0", "-q:v", "45", "-loop", "0", "-an", "-vsync", "0",
+                    out_webp
+                ]
+                subprocess.run(cmd_webp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
 
-            if not has_audio:
-                # Video tidak memiliki track audio -> kirim sebagai stiker animasi biasa
-                client.send_sticker(
-                    to=message.Info.MessageSource.Chat,
-                    file=webp_bytes,
-                    quoted=message,
-                    packname="SunKSenK Bot",
-                    name="Toram Online WA Bot",
-                    passthrough=True
-                )
-                return
+                if not os.path.exists(out_webp) or os.path.getsize(out_webp) == 0:
+                    client.reply_message("Gagal mengonversi video menjadi stiker animasi.", message)
+                    return
 
-            with open(out_ogg, "rb") as af:
-                ogg_bytes = af.read()
+                with open(out_webp, "rb") as wf:
+                    webp_bytes = wf.read()
 
-            # Upload media ke server WhatsApp
-            upload_sticker = client.upload(webp_bytes, MediaType.MediaImage)
-            upload_audio = client.upload(ogg_bytes, MediaType.MediaAudio)
+                # Tambahkan EXIF metadata
+                try:
+                    anim_img = Image.open(io.BytesIO(webp_bytes))
+                    frames_out = [f.copy() for f in ImageSequence.Iterator(anim_img)]
+                    dur = anim_img.info.get('duration', 66)
+                    buf_exif = io.BytesIO()
+                    frames_out[0].save(
+                        buf_exif,
+                        format='WEBP',
+                        save_all=True,
+                        append_images=frames_out[1:],
+                        duration=dur,
+                        loop=0,
+                        exif=add_exif("Toram Online WA Bot", "SunKSenK Sound Sticker")
+                    )
+                    webp_bytes = buf_exif.getvalue()
+                except Exception:
+                    pass
 
-            # Rangkai pesan StickerMessage dengan audioMessage
-            sticker_pb = pb.StickerMessage(
-                URL=upload_sticker.url,
-                directPath=upload_sticker.DirectPath,
-                fileEncSHA256=upload_sticker.FileEncSHA256,
-                fileLength=upload_sticker.FileLength,
-                fileSHA256=upload_sticker.FileSHA256,
-                mediaKey=upload_sticker.MediaKey,
-                mimetype="image/webp",
-                isAnimated=True,
-                audioMessage=pb.AudioMessage(
-                    URL=upload_audio.url,
-                    directPath=upload_audio.DirectPath,
-                    fileEncSHA256=upload_audio.FileEncSHA256,
-                    fileLength=upload_audio.FileLength,
-                    fileSHA256=upload_audio.FileSHA256,
-                    mediaKey=upload_audio.MediaKey,
-                    mimetype="audio/ogg; codecs=opus",
-                    seconds=min(6, max(1, int(len(ogg_bytes) / 6000))),
-                    PTT=False
-                )
-            )
+                if has_audio:
+                    # Video memiliki audio asli -> langsung kirim stiker bersuara!
+                    with open(out_ogg, "rb") as af:
+                        ogg_bytes = af.read()
+                    duration = max(1, min(6, int(len(ogg_bytes) / 6000)))
+                    send_sound_sticker(client, chat_jid, webp_bytes, ogg_bytes, duration, message.Message)
+                    return
+                else:
+                    # Video tidak memiliki audio (misal GIF bisu) -> Simpan visual dan minta audio!
+                    SOUND_STICKER_SESSIONS[session_key] = {
+                        "mode": "waiting_audio",
+                        "webp_bytes": webp_bytes,
+                        "is_animated": True,
+                        "timestamp": time.time()
+                    }
+                    client.reply_message(
+                        "Visual GIF / Video berhasil disimpan!\n\n"
+                        "Karena GIF ini tidak memiliki suara asli, sekarang silakan *kirim* atau *balas* pesan suara (Voice Note/VN) atau Audio (maks 10 detik) yang ingin dijadikan suaranya.\n\n"
+                        "_(Ketik `,batal` untuk membatalkan sesi ini)_",
+                        message
+                    )
+                    return
+            finally:
+                for p in [in_video, out_webp, out_ogg]:
+                    if p and os.path.exists(p):
+                        try: os.remove(p)
+                        except Exception: pass
 
-            out_msg = pb.Message(stickerMessage=sticker_pb)
-            try:
-                out_msg.stickerMessage.contextInfo.CopyFrom(client._make_quoted_message(message.Message))
-            except Exception:
-                pass
+        # Case 3: Target adalah Gambar / GIF (Pillow) / Stiker
+        webp_bytes, is_anim = convert_media_to_sticker(media_bytes, packname="SunKSenK Bot", author="Toram Online WA Bot")
+        if not webp_bytes:
+            client.reply_message("Gagal memproses media menjadi stiker.", message)
+            return
 
-            client.send_message(message.Info.MessageSource.Chat, out_msg)
-
-        finally:
-            for p in [in_video, out_webp, out_ogg]:
-                if p and os.path.exists(p):
-                    try: os.remove(p)
-                    except Exception: pass
-
+        SOUND_STICKER_SESSIONS[session_key] = {
+            "mode": "waiting_audio",
+            "webp_bytes": webp_bytes,
+            "is_animated": is_anim,
+            "timestamp": time.time()
+        }
+        client.reply_message(
+            "Visual Stiker/GIF berhasil disimpan!\n\n"
+            "Sekarang silakan *kirim* atau *balas* pesan suara (Voice Note/VN) atau Audio (maks 10 detik) yang ingin dijadikan suaranya.\n\n"
+            "_(Ketik `,batal` untuk membatalkan sesi ini)_",
+            message
+        )
     except Exception as e:
-        logging.error(f"Error saat membuat sound sticker: {e}")
-        client.reply_message(f"Gagal: Gagal membuat stiker bersuara. Detail: {e}", message)
+        logging.error(f"Error handle_sound_sticker_command: {e}")
+        client.reply_message(f"Gagal memproses stiker bersuara: {e}", message)
 
 
 def _wrap_meme_text(text: str, font: ImageFont.FreeTypeFont, max_width: int, draw: ImageDraw.ImageDraw) -> list[str]:
@@ -5734,12 +5953,10 @@ def on_message(client: NewClient, message: MessageEv):
     else:
         msg_text = extract_text(message).strip()
     
-    # Lewati jika pesan kosong (misal: hanya kirim stiker/gambar tanpa caption)
-    if not msg_text:
-        return
-
     # Ambil pengirim dan nama chat
-    chat_jid = message.Info.MessageSource.Chat
+    chat_jid = message.Info.MessageSource.Chat if (message.Info and message.Info.MessageSource) else None
+    if not chat_jid:
+        return
     chat_jid_str = f"{chat_jid.User}@{chat_jid.Server}"
     sender_name = message.Info.Pushname or "Teman"
     is_group = message.Info.MessageSource.IsGroup or chat_jid.Server == "g.us" or chat_jid_str.endswith("@g.us")
@@ -5753,6 +5970,17 @@ def on_message(client: NewClient, message: MessageEv):
         sender_user = message.Info.MessageSource.Chat.User
 
     clean_sender = sender_user.split('.')[0].split(':')[0].split('@')[0]
+    session_key = f"{chat_jid_str}:{clean_sender}"
+
+    # Cek apakah pengirim sedang dalam sesi pembuatan stiker bersuara (menunggu audio atau visual)
+    if not is_from_me and session_key in SOUND_STICKER_SESSIONS:
+        if handle_sound_sticker_session(client, message, session_key):
+            return
+
+    # Lewati jika pesan kosong (misal: hanya kirim stiker/gambar tanpa caption)
+    if not msg_text:
+        return
+
     owner_set = get_owner_numbers()
     is_owner = is_from_me or (clean_sender in owner_set) or (sender_user in owner_set)
 
