@@ -23,6 +23,7 @@ data/group_messages_cache.json*
 data/group_subscriptions.json*
 data/banned_groups.json*
 data/games_leaderboard.json*
+data/raffy_details_cache.json*
 *.bak
 *.backup
 data/*.bak

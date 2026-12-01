@@ -2790,218 +2790,390 @@ def categorize_item_type(type_label: str) -> str:
     else:
         return "*Lain-lain*"
 
+RAFFY_DETAILS_CACHE_FILE = os.path.join(DATA_DIR, "raffy_details_cache.json")
+RAFFY_CACHE_LOCK = threading.Lock()
+
+def _load_raffy_details_cache() -> dict:
+    if os.path.exists(RAFFY_DETAILS_CACHE_FILE):
+        try:
+            with open(RAFFY_DETAILS_CACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {}
+
+RAFFY_DETAILS_CACHE = _load_raffy_details_cache()
+
+def _save_raffy_details_cache():
+    try:
+        with RAFFY_CACHE_LOCK:
+            with open(RAFFY_DETAILS_CACHE_FILE, "w", encoding="utf-8") as f:
+                json.dump(RAFFY_DETAILS_CACHE, f, ensure_ascii=False)
+    except Exception as e:
+        logging.debug(f"Gagal menyimpan raffy_details_cache.json: {e}")
+
 def fetch_coryn_item_variants(query_or_id) -> dict | None:
-    """Stubb: Tidak lagi menggunakan Coryn Club demi mencegah lag/freeze. Mengembalikan None agar menggunakan data lokal."""
+    """Stubb: Tidak lagi menggunakan Coryn Club demi mencegah lag/freeze."""
+    return None
+
+def _parse_raffy_html_detail(html: str, fallback_item: dict) -> dict | None:
+    """Ekstrak data stats, sumber drop, dan resep craft dari halaman raffy.club/items/{id}"""
+    m = re.search(r'<script[^>]*>(\{"entity".*?)</script>', html)
+    if not m:
+        return None
+    try:
+        payload = json.loads(m.group(1))
+    except Exception:
+        return None
+
+    ent = payload.get("entity")
+    if not isinstance(ent, dict):
+        return None
+
+    name = ent.get("name") or fallback_item.get("name", "Unknown")
+    type_label = ent.get("type_label") or fallback_item.get("type_label", "[Item]")
+
+    stats_lines = []
+    seen_stat_labels = set()
+
+    # 1. Base ATK / Base DEF / Stability / Element dari JSON stats
+    raw_stats = ent.get("stats") or []
+    upgrade_parent_name = ""
+    for st in raw_stats:
+        if not isinstance(st, dict):
+            continue
+        ename = str(st.get("effect_name", "")).strip()
+        amt = st.get("amount", 0)
+        if ename == "Base ATK":
+            stats_lines.append(f"- Base ATK: {amt}")
+            seen_stat_labels.add("base atk")
+        elif ename == "Base DEF":
+            stats_lines.append(f"- Base DEF: {amt}")
+            seen_stat_labels.add("base def")
+        elif ename == "Base Stability %":
+            stats_lines.append(f"- Stability: {amt}%")
+            seen_stat_labels.add("stability")
+        elif ename.endswith(" Element") and amt:
+            el_name = ename.replace(" Element", "").strip()
+            stats_lines.append(f"- Element: {el_name}")
+            seen_stat_labels.add(ename.lower())
+        elif ename.lower() == "upgrade for":
+            # Ambil nama parent dari upgrade_chain atau crysta.chain
+            uc = ent.get("upgrade_chain") or {}
+            if isinstance(uc, dict) and isinstance(uc.get("prev"), dict):
+                upgrade_parent_name = uc["prev"].get("name", "")
+            if not upgrade_parent_name:
+                cc = (ent.get("crysta") or {}).get("chain") or {}
+                if isinstance(cc, dict) and isinstance(cc.get("requires"), dict):
+                    upgrade_parent_name = cc["requires"].get("name", "")
+
+    # 2. Parse HTML <section aria-labelledby="fx-h"> untuk formatting stat + kondisi yang rapi
+    soup = BeautifulSoup(html, "html.parser")
+    fx_sec = soup.find("section", attrs={"aria-labelledby": "fx-h"})
+    parsed_fx_from_html = False
+    if fx_sec:
+        top_fx_list = fx_sec.find("div", class_="fx-list")
+        if top_fx_list:
+            for child in top_fx_list.find_all(recursive=False):
+                cls = child.get("class") or []
+                if "fx-group" in cls:
+                    for fx_el in child.find_all("span", class_="fx", recursive=False):
+                        b_el = fx_el.find("b")
+                        spans = fx_el.find_all("span", recursive=False)
+                        if b_el and spans:
+                            lbl = spans[0].get_text(strip=True)
+                            val = b_el.get_text(strip=True)
+                            stats_lines.append(f"- {lbl}: {val}")
+                            parsed_fx_from_html = True
+                        else:
+                            txt = fx_el.get_text(" ", strip=True)
+                            if txt:
+                                stats_lines.append(f"- {txt}")
+                                parsed_fx_from_html = True
+                elif "fx-cond" in cls:
+                    cond_el = child.find("span", class_="cond", recursive=False)
+                    cond_txt = cond_el.get_text(" ", strip=True) if cond_el else "Kondisi Khusus"
+                    inner_list = child.find("div", class_="fx-list", recursive=False)
+                    if inner_list:
+                        stats_lines.append(f"- {cond_txt}:")
+                        for fx_el in inner_list.find_all("span", class_="fx"):
+                            b_el = fx_el.find("b")
+                            spans = fx_el.find_all("span", recursive=False)
+                            if b_el and spans:
+                                lbl = spans[0].get_text(strip=True)
+                                val = b_el.get_text(strip=True)
+                                stats_lines.append(f"  • {lbl}: {val}")
+                                parsed_fx_from_html = True
+                            else:
+                                txt = fx_el.get_text(" ", strip=True)
+                                if txt:
+                                    stats_lines.append(f"  • {txt}")
+                                    parsed_fx_from_html = True
+
+    # Fallback jika HTML fx-h kosong tetapi JSON stats ada
+    if not parsed_fx_from_html and raw_stats:
+        for st in raw_stats:
+            if not isinstance(st, dict):
+                continue
+            ename = str(st.get("effect_name", "")).strip()
+            elower = ename.lower()
+            if elower in ("base atk", "base def", "base stability %", "upgrade for") or elower.endswith(" element"):
+                continue
+            amt = st.get("amount", 0)
+            if elower.endswith("%"):
+                clean_name = ename[:-1].strip()
+                sign = "+" if amt > 0 else ""
+                stats_lines.append(f"- {clean_name}: {sign}{amt}%")
+            else:
+                sign = "+" if amt > 0 else ""
+                stats_lines.append(f"- {ename}: {sign}{amt}")
+
+    if upgrade_parent_name:
+        stats_lines.append(f"- Upgrade dari Crysta: {get_item_bilingual_name(upgrade_parent_name)}")
+
+    # 3. Parse cara mendapatkan (dropped_by, obtained_from, recipes)
+    obtained_lines = []
+    dropped_by = ent.get("dropped_by") or []
+    if dropped_by:
+        grouped = {}
+        order = []
+        for d in dropped_by:
+            if not isinstance(d, dict):
+                continue
+            m_name = str(d.get("monster_name") or "").strip()
+            m_type = str(d.get("type_label") or "").strip()
+            m_map = str(d.get("map_name") or "").strip()
+            m_lvl = d.get("level")
+            key = (m_name, m_type, m_map)
+            if key not in grouped:
+                grouped[key] = []
+                order.append(key)
+            if m_lvl is not None and str(m_lvl) not in grouped[key]:
+                grouped[key].append(str(m_lvl))
+
+        for key in order[:8]:
+            m_name, m_type, m_map = key
+            lvls = grouped[key]
+            lvl_str = f"Lv. {'/'.join(lvls)}" if lvls else ""
+            meta_parts = [p for p in [lvl_str, m_type] if p]
+            meta_str = f" ({' '.join(meta_parts)})" if meta_parts else ""
+            map_str = f" | {m_map}" if m_map else ""
+            obtained_lines.append(f"- {m_name}{meta_str}{map_str}")
+        if len(order) > 8:
+            obtained_lines.append(f"- _...dan {len(order) - 8} lokasi drop lainnya_")
+
+    # Cek NPC / sumber lain di obtained_from (non-monster)
+    obtained_from = ent.get("obtained_from") or []
+    other_sources = []
+    for ob in obtained_from:
+        if not isinstance(ob, dict):
+            continue
+        if ob.get("monster_name"):
+            continue
+        src_name = ob.get("npc_name") or ob.get("source_name") or ob.get("name") or ""
+        src_name = str(src_name).strip()
+        if src_name and src_name not in other_sources:
+            other_sources.append(src_name)
+    for src in other_sources[:5]:
+        obtained_lines.append(f"- {src}")
+
+    # Cek Resep Blacksmith jika ada
+    recipes = ent.get("recipes") or []
+    if recipes:
+        seen_mat_sigs = set()
+        shown_recipes = 0
+        for rec in recipes:
+            if not isinstance(rec, dict):
+                continue
+            mats = rec.get("materials") or []
+            mat_parts = []
+            for mt in mats:
+                if isinstance(mt, dict):
+                    mt_amt = mt.get("amount", "")
+                    mt_name = mt.get("name", "")
+                    if mt_name:
+                        mat_parts.append(f"{mt_amt}x {mt_name}".strip())
+            mat_sig = "|".join(mat_parts)
+            if mat_sig in seen_mat_sigs and shown_recipes >= 1:
+                continue
+            seen_mat_sigs.add(mat_sig)
+
+            npc_lbl = rec.get("npc") or "Blacksmith"
+            rec_lv = rec.get("level")
+            rec_fee = rec.get("fee")
+            head_parts = [f"Craft {npc_lbl}"]
+            info_sub = []
+            if rec_lv:
+                info_sub.append(f"Lv.{rec_lv}")
+            if rec_fee is not None:
+                info_sub.append(f"Fee {rec_fee} Spina")
+            info_str = f" ({', '.join(info_sub)})" if info_sub else ""
+            obtained_lines.append(f"- {''.join(head_parts)}{info_str}")
+            if mat_parts:
+                obtained_lines.append(f"  • Bahan: {', '.join(mat_parts)}")
+            shown_recipes += 1
+            if shown_recipes >= 2:
+                break
+
+    if not obtained_lines:
+        meta_note = (ent.get("meta") or {}).get("note") or ""
+        if meta_note:
+            obtained_lines.append(f"- {meta_note}")
+        elif upgrade_parent_name:
+            obtained_lines.append(f"- Upgrade dari Crysta {upgrade_parent_name}")
+
+    return {
+        "name": name,
+        "type_label": type_label,
+        "stats_lines": stats_lines,
+        "obtained_lines": obtained_lines,
+        "upgrade_parent": upgrade_parent_name
+    }
+
+def fetch_raffy_item_detail(item: dict) -> dict | None:
+    """Mengambil detail item (stats & perolehan) dari raffy.club dengan local disk cache."""
+    item_id = item.get("id")
+    if not item_id or item.get("is_custom_local"):
+        return None
+
+    cid_key = str(item_id)
+    cached = RAFFY_DETAILS_CACHE.get(cid_key)
+    if isinstance(cached, dict) and cached.get("name"):
+        return cached
+
+    url = f"https://raffy.club/items/{cid_key}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=6) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+            parsed = _parse_raffy_html_detail(html, item)
+            if parsed:
+                RAFFY_DETAILS_CACHE[cid_key] = parsed
+                _save_raffy_details_cache()
+                return parsed
+    except urllib.error.HTTPError as e:
+        logging.debug(f"raffy.club HTTP {e.code} untuk item #{cid_key}")
+    except Exception as e:
+        logging.debug(f"Gagal mengambil detail raffy.club untuk item #{cid_key}: {e}")
     return None
 
 def format_item_detail(item: dict) -> str:
-    """Memformat data item equipment/armor/weapon/crysta dari database lokal (0 latency, murni lokal tanpa coryn.club)"""
+    """Memformat data item equipment/armor/weapon/crysta dalam format ringkas dan lengkap."""
     item_id = item.get("id")
     item_name = item.get("name", "Unknown")
     type_label = item.get("type_label", "[Item]")
-    sell = item.get("sell", 0)
-    process = item.get("process", 0)
-    process_amt = item.get("process_amount", 1)
 
-    display_name = get_item_bilingual_name(item_name)
-    
-    reply = []
-    reply.append(f"*DETAIL ITEM: {display_name.upper()}*")
-    reply.append(f"- *Nama:* {display_name}")
-    reply.append(f"- *Tipe:* {type_label}")
-    reply.append(f"- *Harga Jual:* {sell} Spina | *Proses:* {process} (x{process_amt})")
-    reply.append("")
+    stats_lines = []
+    obtained_lines = []
 
-    # Cek apakah item adalah Crysta / Xtall
-    is_crysta = "crysta" in type_label.lower() or "xtall" in type_label.lower() or item.get("type_id") in [200, 201, 202, 203, 204, 210]
-
-    if is_crysta:
-        reply.append("──────────────────")
-        reply.append("*[INFORMASI UPGRADE & TIPE]*")
-        reply.append("──────────────────")
-
-        # Cek data upgrade dari crysta_upgrades.json
-        crystas_db = get_crysta_upgrades() or {}
-        cid_str = str(item_id) if item_id else ""
-        c_info = crystas_db.get(cid_str) or {}
-        upgrades_id = item.get("upgrades_id") or c_info.get("upgrades_id")
-
-        if upgrades_id:
-            parent_info = crystas_db.get(str(upgrades_id)) or {}
-            parent_name = parent_info.get("name", f"Crysta #{upgrades_id}")
-            disp_parent = get_item_bilingual_name(parent_name)
-            reply.append(f"- *Upgrade Dari Crysta:* {disp_parent}")
-            reply.append(f"- *Catatan:* Perlu memasang {disp_parent} terlebih dahulu sebelum upgrade ke {display_name}.")
-        else:
-            reply.append("- *Tipe Upgrade:* Base Crysta (Dapat dipasang langsung ke slot kosong tanpa memerlukan crysta sebelumnya).")
-
-        badge = item.get("meta", {}).get("badge", "") if isinstance(item.get("meta"), dict) else ""
-        note = item.get("meta", {}).get("note", "") if isinstance(item.get("meta"), dict) else ""
-        if badge:
-            reply.append(f"- *Status / Update:* {badge}")
-        if note:
-            reply.append(f"- *Info Tambahan:* {note}")
-
-        reply.append(f"- *Rute Lengkap:* Ketik `,rute {item_name}` atau `,rute #{item_id}` untuk melihat pohon upgrade lengkap.")
-        reply.append("")
-
-        # Stats
-        reply.append("──────────────────")
-        reply.append("*[STATUS & STATS / EFEK]*")
-        reply.append("──────────────────")
-        stats_list = []
+    if item.get("is_custom_local"):
+        # Item custom lokal
         if item.get("custom_stats_list"):
-            stats_list = item["custom_stats_list"]
+            stats_lines = list(item["custom_stats_list"])
         elif item.get("stats"):
-            if isinstance(item["stats"], list):
-                for s in item["stats"]:
-                    if isinstance(s, dict):
-                        val = s.get("amount", 0)
-                        sign = "+" if val > 0 else ""
-                        stats_list.append(f"- {s.get('effect_name', 'Unknown')}: {sign}{val}")
-                    else:
-                        stats_list.append(f"- {s}")
-            else:
-                for line in str(item["stats"]).split("\n"):
-                    if line.strip():
-                        stats_list.append(line.strip() if line.strip().startswith("-") else f"- {line.strip()}")
+            for line in str(item["stats"]).split("\n"):
+                if line.strip():
+                    stats_lines.append(line.strip() if line.strip().startswith("-") else f"- {line.strip()}")
 
-        if stats_list:
-            for s in stats_list:
-                m_upg = re.match(r"^-\s*Upgrade for:\s*(.+)$", s, re.IGNORECASE)
-                if m_upg:
-                    target_c = m_upg.group(1).strip()
-                    reply.append(f"- Upgrade dari Crysta: {get_item_bilingual_name(target_c)}")
-                else:
-                    reply.append(s)
-        else:
-            reply.append("- Efek stats belum tersimpan di database lokal. Silakan cek langsung di in-game atau ketik `,rute` untuk rute upgrade.")
-        reply.append("")
-
-        # Lokasi / Cara Mendapatkan
-        reply.append("──────────────────")
-        reply.append("*[CARA MENDAPATKAN]*")
-        reply.append("──────────────────")
-        obtains_list = []
         if item.get("custom_obtained_list"):
-            obtains_list = item["custom_obtained_list"]
-        elif item.get("obtains") and isinstance(item["obtains"], list):
-            for ob in item["obtains"]:
-                m_name = ob.get("name", "")
-                m_type = ob.get("type_label", "")
-                m_map = ob.get("map_name", "")
-                loc = f" ({m_map})" if m_map else ""
-                obtains_list.append(f"{m_name} [{m_type}]{loc}")
+            obtained_lines = list(item["custom_obtained_list"])
         elif item.get("obtaining"):
-            obtains_list = [str(item["obtaining"])]
-
-        if obtains_list:
-            for ob in obtains_list:
-                reply.append(f"- {ob}")
-        else:
-            if upgrades_id:
-                reply.append("- Diperoleh dari Upgrade Crysta / Drop Boss Toram World.")
-            else:
-                reply.append("- Drop Boss / Monster Toram World.")
-        reply.append("")
-
+            for line in str(item["obtaining"]).split("\n"):
+                if line.strip():
+                    obtained_lines.append(line.strip() if line.strip().startswith("-") else f"- {line.strip()}")
     else:
-        # Non-Crysta (Weapon, Armor, Additional, Special, Usable, Material)
-        reply.append("──────────────────")
-        reply.append("1. *[DROP FROM BOSS / MONSTER]*")
-        reply.append("──────────────────")
-
-        drops = item.get("drop_sections", [])
-        if drops:
-            for idx, d in enumerate(drops[:2]):
-                if len(drops) > 1:
-                    reply.append(f"*Varian Drop {idx+1}:*")
-                if d.get("stats"):
-                    reply.append("*Status & Stats (Drop):*")
-                    for s in d["stats"]:
-                        reply.append(s if s.startswith("-") else f"- {s}")
-                else:
-                    reply.append("*Status & Stats (Drop):* Tidak ada data statistik khusus")
-
-                if d.get("obtained"):
-                    reply.append("\n*Lokasi Drop & Monster/Boss:*")
-                    for ob in d["obtained"]:
-                        reply.append(f"- {ob}")
-                else:
-                    reply.append("\n*Lokasi Drop:* Boss / Monster Toram World")
-                reply.append("")
+        # Ambil detail dari cache atau raffy.club/items/{id}
+        raffy_data = fetch_raffy_item_detail(item)
+        if raffy_data:
+            item_name = raffy_data.get("name") or item_name
+            type_label = raffy_data.get("type_label") or type_label
+            stats_lines = list(raffy_data.get("stats_lines") or [])
+            obtained_lines = list(raffy_data.get("obtained_lines") or [])
         else:
-            stats_text = ""
-            if "stats" in item and item["stats"]:
+            # Fallback ke field lokal jika raffy.club tidak tersedia / 404
+            if item.get("stats"):
                 if isinstance(item["stats"], list):
-                    stats_lines = []
-                    for stat in item["stats"]:
-                        if isinstance(stat, dict):
-                            val = stat.get("amount", 0)
+                    for s in item["stats"]:
+                        if isinstance(s, dict):
+                            val = s.get("amount", 0)
                             sign = "+" if val > 0 else ""
-                            stats_lines.append(f"- {stat.get('effect_name', 'Unknown')}: {sign}{val}")
+                            stats_lines.append(f"- {s.get('effect_name', 'Unknown')}: {sign}{val}")
                         else:
-                            stats_lines.append(f"- {stat}")
-                    stats_text = "\n".join(stats_lines)
+                            stats_lines.append(f"- {s}")
                 else:
-                    stats_text = str(item["stats"])
+                    for line in str(item["stats"]).split("\n"):
+                        if line.strip():
+                            stats_lines.append(line.strip() if line.strip().startswith("-") else f"- {line.strip()}")
 
-            if stats_text:
-                reply.append("*Status & Stats:*")
-                reply.append(stats_text)
-            else:
-                reply.append("*Status & Stats:* Tidak ada data/efek khusus")
+            # Cek parent crysta di crysta_upgrades.json jika crysta
+            is_crysta = "crysta" in type_label.lower() or "xtall" in type_label.lower() or item.get("type_id") in [200, 201, 202, 203, 204, 210]
+            if is_crysta and item_id:
+                crystas_db = get_crysta_upgrades() or {}
+                c_info = crystas_db.get(str(item_id)) or {}
+                upgrades_id = item.get("upgrades_id") or c_info.get("upgrades_id")
+                if upgrades_id:
+                    parent_info = crystas_db.get(str(upgrades_id)) or {}
+                    parent_name = parent_info.get("name", f"Crysta #{upgrades_id}")
+                    stats_lines.append(f"- Upgrade dari Crysta: {get_item_bilingual_name(parent_name)}")
 
-            obtains_text = ""
-            if "obtains" in item and item["obtains"]:
-                ob_lines = []
+            if item.get("obtains") and isinstance(item["obtains"], list):
                 for ob in item["obtains"]:
                     m_name = ob.get("name", "")
                     m_type = ob.get("type_label", "")
                     m_map = ob.get("map_name", "")
                     loc = f" ({m_map})" if m_map else ""
-                    ob_lines.append(f"- {m_name} [{m_type}]{loc}")
-                obtains_text = "\n".join(ob_lines)
-            elif "obtaining" in item and item["obtaining"]:
-                obtains_text = f"- {item['obtaining']}"
+                    obtained_lines.append(f"- {m_name} [{m_type}]{loc}")
+            elif item.get("obtaining"):
+                obtained_lines.append(f"- {item['obtaining']}")
+            elif isinstance(item.get("meta"), dict) and item["meta"].get("note"):
+                obtained_lines.append(f"- {item['meta']['note']}")
 
-            if obtains_text:
-                reply.append("\n*Lokasi Drop / Perolehan:*")
-                reply.append(obtains_text)
+    display_name = get_item_bilingual_name(item_name)
+
+    reply = [
+        "*DETAIL ITEM*",
+        "──────────────────",
+        f"- *Nama:* {display_name}",
+        f"- *Tipe:* {type_label}",
+        "",
+        "*[STATUS & STATS / EFEK]*",
+        "──────────────────"
+    ]
+
+    if stats_lines:
+        for s in stats_lines:
+            m_upg = re.match(r"^-\s*Upgrade for:\s*(.+)$", s, re.IGNORECASE)
+            if m_upg:
+                target_c = m_upg.group(1).strip()
+                reply.append(f"- Upgrade dari Crysta: {get_item_bilingual_name(target_c)}")
             else:
-                reply.append("\n*Lokasi Drop:* Boss / Monster Toram World")
-            reply.append("")
+                reply.append(s)
+    else:
+        reply.append("- Tidak ada data status/efek khusus.")
 
-        reply.append("──────────────────")
-        reply.append("2. *[CRAFT FROM BLACKSMITH]*")
-        reply.append("──────────────────")
-        crafts = item.get("craft_sections", [])
-        if crafts:
-            for idx, c in enumerate(crafts[:2]):
-                if len(crafts) > 1:
-                    reply.append(f"*Varian Craft {idx+1}:*")
-                if c.get("stats"):
-                    reply.append("*Status & Stats Crafting (BS):*")
-                    for s in c["stats"]:
-                        reply.append(s if s.startswith("-") else f"- {s}")
-                else:
-                    reply.append("*Status & Stats Crafting (BS):* Memiliki Potential Point untuk Statting BS")
+    reply.extend([
+        "",
+        "*[CARA MENDAPATKAN]*",
+        "──────────────────"
+    ])
 
-                if c.get("recipe"):
-                    reply.append("\n*Resep & Bahan Crafting Blacksmith:*")
-                    lines = str(c["recipe"]).split("\n")
-                    for line in lines:
-                        line_s = line.strip()
-                        if line_s:
-                            reply.append(f"  {line_s}")
-                else:
-                    reply.append("\n*Resep Crafting:* Dapat dibuat di NPC Blacksmith / Player Smith Skill.")
-                reply.append("")
-        else:
-            reply.append("_Item ini tidak dapat dibuat di NPC Blacksmith / Smith Skill (Murni Drop)._\n")
-
-    if item_id:
-        reply.append(f"_Ref: https://raffy.club/item.php?id={item_id}_")
+    if obtained_lines:
+        for ob in obtained_lines:
+            ob_str = str(ob)
+            if ob_str.startswith("- ") or ob_str.startswith("  •"):
+                reply.append(ob_str)
+            else:
+                reply.append(f"- {ob_str}")
+    else:
+        reply.append("- Drop Boss / Monster / Event Toram World.")
 
     return "\n".join(reply).strip()
 
