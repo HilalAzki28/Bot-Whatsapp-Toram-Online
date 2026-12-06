@@ -6,6 +6,7 @@ services:
     restart: unless-stopped
     environment:
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - WHATSAPP_PLATFORM_TYPE=${WHATSAPP_PLATFORM_TYPE:-}
     volumes:
       # Mount sesi & data agar login WhatsApp dan database tidak hilang
       - ./whatsapp_session.sqlite3:/app/whatsapp_session.sqlite3

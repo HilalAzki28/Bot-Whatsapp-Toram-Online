@@ -52,7 +52,8 @@ import threading
 from contextlib import contextmanager
 from bs4 import BeautifulSoup
 from neonize.client import NewClient, ParticipantChange, JID
-from neonize.events import ConnectedEv, MessageEv, GroupInfoEv
+from neonize.events import ConnectedEv, MessageEv, GroupInfoEv, UndecryptableMessageEv
+from neonize.proto.waCompanionReg.WAWebProtobufsCompanionReg_pb2 import DeviceProps
 import hashlib
 import base64
 import struct
@@ -663,8 +664,46 @@ from respon_bot import get_menu_text, ABOUT_TEXT, PING_TEXT, QUOTE_TEXT, MQ_TEXT
 # Atur logging untuk melihat status koneksi dan aktivitas bot
 logging.basicConfig(level=logging.INFO)
 
+def _load_dotenv_file():
+    """Membaca variabel dari file .env di root project atau folder data/ (bila ada) tanpa dependensi eksternal."""
+    for env_path in (os.path.join(PROJECT_ROOT, ".env"), os.path.join(DATA_DIR, ".env")):
+        if os.path.exists(env_path):
+            try:
+                with open(env_path, "r", encoding="utf-8") as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        k, v = line.split("=", 1)
+                        k = k.strip()
+                        v = v.strip().strip('"').strip("'")
+                        if k and k not in os.environ:
+                            os.environ[k] = v
+            except Exception as e:
+                logging.debug(f"Gagal membaca {env_path}: {e}")
+
+_load_dotenv_file()
+
+def _build_device_props_from_env() -> DeviceProps | None:
+    """Membuat DeviceProps opsional dari env WHATSAPP_PLATFORM_TYPE (misal ANDROID_PHONE / IPAD)."""
+    plat_name = os.environ.get("WHATSAPP_PLATFORM_TYPE", "").strip().upper()
+    if not plat_name:
+        return None
+    plat_val = DeviceProps.PlatformType.Value(plat_name) if plat_name in DeviceProps.PlatformType.keys() else None
+    if plat_val is None:
+        logging.warning(f"WHATSAPP_PLATFORM_TYPE '{plat_name}' tidak dikenal, menggunakan default Neonize.")
+        return None
+    os_name = os.environ.get("WHATSAPP_DEVICE_OS", "").strip() or (
+        "Android" if "ANDROID" in plat_name else ("iPadOS" if plat_name == "IPAD" else "Neonize")
+    )
+    logging.info(f"Menggunakan custom DeviceProps: os={os_name}, platformType={plat_name}")
+    return DeviceProps(os=os_name, platformType=plat_val)
+
 # Inisialisasi klien Neonize dengan database lokal untuk persistence sesi
-client = NewClient(os.path.join(PROJECT_ROOT, "whatsapp_session.sqlite3"))
+client = NewClient(
+    os.path.join(PROJECT_ROOT, "whatsapp_session.sqlite3"),
+    props=_build_device_props_from_env()
+)
 
 # Cache lokal untuk menyimpan data anggota & admin grup (durasi 10 menit)
 GROUP_CACHE = {}
@@ -674,6 +713,9 @@ MAX_GROUP_CACHE_SIZE = 500
 GROUP_MESSAGES_CACHE_FILE = os.path.join(DATA_DIR, "group_messages_cache.json")
 VIEWONCE_CACHE_DIR = os.path.join(DATA_DIR, "viewonce_cache")
 os.makedirs(VIEWONCE_CACHE_DIR, exist_ok=True)
+UNAVAILABLE_VIEWONCE_CACHE = {}  # msg_id -> {"chat_jid": str, "timestamp": float}
+INFLIGHT_VO_DOWNLOADS = {}       # msg_id -> threading.Event
+VO_INFLIGHT_LOCK = threading.Lock()
 
 def is_view_once_message(msg: pb.Message = None, ev: MessageEv = None) -> bool:
     """Mendeteksi apakah pesan memiliki pembungkus atau flag viewOnce (1x lihat)"""
@@ -842,25 +884,6 @@ presence_worker = threading.Thread(target=keepalive_presence_worker, daemon=True
 presence_worker.start()
 
 # --- GEMINI AI INTEGRATION WITH AUTOMATIC MODEL DISCOVERY & FALLBACK ---
-def _load_dotenv_file():
-    """Membaca variabel dari file .env di root project atau folder data/ (bila ada) tanpa dependensi eksternal."""
-    for env_path in (os.path.join(PROJECT_ROOT, ".env"), os.path.join(DATA_DIR, ".env")):
-        if os.path.exists(env_path):
-            try:
-                with open(env_path, "r", encoding="utf-8") as f:
-                    for raw_line in f:
-                        line = raw_line.strip()
-                        if not line or line.startswith("#") or "=" not in line:
-                            continue
-                        k, v = line.split("=", 1)
-                        k = k.strip()
-                        v = v.strip().strip('"').strip("'")
-                        if k and k not in os.environ:
-                            os.environ[k] = v
-            except Exception as e:
-                logging.debug(f"Gagal membaca {env_path}: {e}")
-
-_load_dotenv_file()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 GEMINI_BASE_MODELS = [
@@ -3010,9 +3033,16 @@ def cache_group_message(message: MessageEv):
                 expected_count = cand_m.albumMessage.expectedImageCount or 0
                 break
 
+        raw_ev_msg = getattr(message, 'Raw', None)
+        raw_ev_unwrapped = deep_unwrap_message(raw_ev_msg) if raw_ev_msg else None
+
         media_msg, is_img, img_caption = extract_media_submessage(message.Message)
         if not is_img and unwrapped:
             media_msg, is_img, img_caption = extract_media_submessage(unwrapped)
+        if not is_img and raw_ev_msg:
+            media_msg, is_img, img_caption = extract_media_submessage(raw_ev_msg)
+        if not is_img and raw_ev_unwrapped:
+            media_msg, is_img, img_caption = extract_media_submessage(raw_ev_unwrapped)
 
         ts = time.time()
         if hasattr(message.Info, 'Timestamp') and message.Info.Timestamp:
@@ -3032,9 +3062,10 @@ def cache_group_message(message: MessageEv):
                         parent_id = past_item.get("id")
                         break
 
+        raw_store = message.Message if (message.Message and message.Message.ByteSize() > 0) else (raw_ev_msg or message.Message)
         raw_json = ""
         try:
-            raw_json = MessageToJson(message.Message)
+            raw_json = MessageToJson(raw_store)
         except Exception:
             pass
 
@@ -3058,7 +3089,7 @@ def cache_group_message(message: MessageEv):
             "caption": img_caption,
             "text": text_content,
             "media_msg": media_msg,
-            "raw_message": message.Message,
+            "raw_message": raw_store,
             "raw_json": raw_json
         }
 
@@ -6377,6 +6408,31 @@ def on_connected(client: NewClient, event: ConnectedEv):
     except Exception as e:
         logging.debug(f"Gagal mengirim status presence saat connected: {e}")
 
+@client.event(UndecryptableMessageEv)
+def on_undecryptable_message(client: NewClient, event: UndecryptableMessageEv):
+    """Mencatat pesan 1x lihat yang ditahan server WhatsApp (<unavailable type='view_once'>) agar ,view memberi info akurat."""
+    try:
+        info = getattr(event, 'Info', None)
+        m_id = getattr(info, 'ID', '') if info else ''
+        if not m_id:
+            return
+        src = getattr(info, 'MessageSource', None)
+        chat_jid = getattr(src, 'Chat', None)
+        chat_jid_str = f"{chat_jid.User}@{chat_jid.Server}" if chat_jid else ""
+        if getattr(event, 'IsUnavailable', False):
+            UNAVAILABLE_VIEWONCE_CACHE[m_id] = {
+                "chat_jid": chat_jid_str,
+                "timestamp": time.time(),
+            }
+            # Bersihkan cache lama (> 1000 item)
+            if len(UNAVAILABLE_VIEWONCE_CACHE) > 1000:
+                oldest_key = next(iter(UNAVAILABLE_VIEWONCE_CACHE))
+                UNAVAILABLE_VIEWONCE_CACHE.pop(oldest_key, None)
+            logging.info(f"[UNAVAILABLE CACHE] Mencatat pesan tidak tersedia ID={m_id} di {chat_jid_str}")
+    except Exception as e:
+        logging.debug(f"Error on_undecryptable_message: {e}")
+
+
 @client.event(MessageEv)
 def on_message(client: NewClient, message: MessageEv):
     # Simpan semua pesan ke cache riwayat terlebih dahulu agar tidak ada media yang terlewat
@@ -6384,9 +6440,17 @@ def on_message(client: NewClient, message: MessageEv):
 
     # Jika ini adalah pesan 1x lihat (View Once), unduh dan simpan salinan aslinya secara otomatis di background
     if is_view_once_message(message.Message, message):
-        def _pre_cache_vo_worker(m_ev):
+        m_id_init = message.Info.ID if message.Info else ""
+        ev_done = None
+        if m_id_init:
+            with VO_INFLIGHT_LOCK:
+                if m_id_init not in INFLIGHT_VO_DOWNLOADS:
+                    ev_done = threading.Event()
+                    INFLIGHT_VO_DOWNLOADS[m_id_init] = ev_done
+
+        def _pre_cache_vo_worker(m_ev, done_event):
+            m_id = m_ev.Info.ID if m_ev.Info else ""
             try:
-                m_id = m_ev.Info.ID if m_ev.Info else ""
                 if not m_id:
                     return
                 dat_path = os.path.join(VIEWONCE_CACHE_DIR, f"{m_id}.dat")
@@ -6399,12 +6463,14 @@ def on_message(client: NewClient, message: MessageEv):
 
                 unwrapped_m = deep_unwrap_message(m_ev.Message)
                 media_bytes, errs = download_media_helper(client, m_ev.Message, unwrapped_m)
+                raw_unwrapped = None
                 if not media_bytes and hasattr(m_ev, 'Raw') and m_ev.Raw:
-                    media_bytes, errs = download_media_helper(client, m_ev.Raw, deep_unwrap_message(m_ev.Raw))
+                    raw_unwrapped = deep_unwrap_message(m_ev.Raw)
+                    media_bytes, errs = download_media_helper(client, m_ev.Raw, raw_unwrapped)
                 
                 caption = ""
                 m_type = ""
-                target_check = unwrapped_m or m_ev.Message
+                target_check = unwrapped_m or raw_unwrapped or m_ev.Message
                 if target_check:
                     if target_check.HasField('imageMessage'):
                         caption = target_check.imageMessage.caption or ""
@@ -6436,8 +6502,14 @@ def on_message(client: NewClient, message: MessageEv):
                     logging.warning(f"Gagal pre-cache view-once {m_id}: {errs}")
             except Exception as e:
                 logging.warning(f"Pre-cache view-once error for {m_id}: {e}")
+            finally:
+                if done_event:
+                    done_event.set()
+                if m_id:
+                    with VO_INFLIGHT_LOCK:
+                        INFLIGHT_VO_DOWNLOADS.pop(m_id, None)
                 
-        threading.Thread(target=_pre_cache_vo_worker, args=(message,), daemon=True).start()
+        threading.Thread(target=_pre_cache_vo_worker, args=(message, ev_done), daemon=True).start()
 
     # Ekstrak waktu pesan dan abaikan perintah lampau yang dikirim saat bot sedang mati / offline
     msg_ts = 0.0
@@ -7176,12 +7248,20 @@ def on_message(client: NewClient, message: MessageEv):
         unwrapped_quote = deep_unwrap_message(quoted_msg)
         target_unwrapped = unwrapped_quote
 
+        # Jika pre-cache worker untuk stanza_id ini sedang mengunduh di background, tunggu maks 5 detik
+        if stanza_id:
+            with VO_INFLIGHT_LOCK:
+                inflight_ev = INFLIGHT_VO_DOWNLOADS.get(stanza_id)
+            if inflight_ev:
+                inflight_ev.wait(timeout=5.0)
+
+        is_known_unavailable_vo = bool(stanza_id and stanza_id in UNAVAILABLE_VIEWONCE_CACHE)
+
         # METODE 1: Cek pre-cached file di disk (VIEWONCE_CACHE_DIR)
         if stanza_id:
             dat_path = os.path.join(VIEWONCE_CACHE_DIR, f"{stanza_id}.dat")
             meta_path = os.path.join(VIEWONCE_CACHE_DIR, f"{stanza_id}.json")
             if not os.path.exists(dat_path):
-                # Cari file yang namanya cocok (case-insensitive atau prefix/suffix match)
                 try:
                     for fn in os.listdir(VIEWONCE_CACHE_DIR):
                         if fn.endswith(".dat"):
@@ -7234,9 +7314,8 @@ def on_message(client: NewClient, message: MessageEv):
                 if media_bytes and not caption:
                     caption = cached_item.get("caption", None)
 
-        # METODE 2B: Fallback cari pesan 1x lihat atau media terbaru dari chat ini jika stanza_id tidak cocok
-        if not media_bytes:
-            # 1. Cek dari file VIEWONCE_CACHE_DIR untuk chat_jid_str dalam 30 menit terakhir
+        # METODE 2B: Fallback hanya jika pesan BUKAN unavailable stub & hanya untuk is_view_once yang tepat
+        if not media_bytes and not is_known_unavailable_vo:
             try:
                 for fn in sorted(os.listdir(VIEWONCE_CACHE_DIR), reverse=True):
                     if fn.endswith(".json"):
@@ -7245,7 +7324,7 @@ def on_message(client: NewClient, message: MessageEv):
                         if os.path.exists(dp) and os.path.getsize(dp) > 0:
                             with open(mp, "r", encoding="utf-8") as f:
                                 meta = json.load(f)
-                            if meta.get("chat_jid") == chat_jid_str and (time.time() - meta.get("timestamp", 0) <= 1800):
+                            if meta.get("chat_jid") == chat_jid_str and (time.time() - meta.get("timestamp", 0) <= 600):
                                 with open(dp, "rb") as f:
                                     media_bytes = f.read()
                                 media_type = meta.get("type", "")
@@ -7254,10 +7333,9 @@ def on_message(client: NewClient, message: MessageEv):
             except Exception as e:
                 all_diagnostics.append(f"fallback_disk: {e}")
 
-        if not media_bytes:
-            # 2. Cek dari GROUP_MESSAGE_CACHE untuk pesan is_view_once atau is_image terbaru dalam 30 menit terakhir
+        if not media_bytes and not is_known_unavailable_vo:
             for item in reversed(GROUP_MESSAGE_CACHE.get(chat_jid_str, [])):
-                if (item.get("is_view_once") or item.get("is_image")) and (time.time() - item.get("timestamp", 0) <= 1800):
+                if item.get("is_view_once") and (time.time() - item.get("timestamp", 0) <= 600):
                     cached_raw = item.get("raw_message")
                     if cached_raw:
                         cached_unwrapped = deep_unwrap_message(cached_raw)
@@ -7304,15 +7382,33 @@ def on_message(client: NewClient, message: MessageEv):
 
         # Jika semua metode gagal
         if not media_bytes:
-            diag_str = f"\nDetail kendala: {'; '.join(all_diagnostics[:3])}" if all_diagnostics else ""
-            client.reply_message(
-                "Gagal: Tidak dapat mengunduh media 1x lihat tersebut.\n"
-                "Penyebab: Media tidak ditemukan di memori server atau tautan unduhan WhatsApp telah kedaluwarsa.\n\n"
-                "Tips: Pastikan bot sedang online di grup saat media 1x lihat dikirimkan agar tersimpan otomatis."
-                + diag_str,
-                message
-            )
+            diag_str = f"\nDetail: {'; '.join(all_diagnostics[:3])}" if all_diagnostics else ""
+            if is_known_unavailable_vo or any("no url present" in d.lower() for d in all_diagnostics):
+                client.reply_message(
+                    "Gagal: Media 1x lihat ini ditahan oleh server WhatsApp (`unavailable type: view_once`).\n\n"
+                    "*Penyebab:*\n"
+                    "WhatsApp membatasi pengiriman file & kunci dekripsi pesan 1x lihat ke perangkat tertaut (*Linked Devices / WhatsApp Web*), sehingga bot tidak menerima isi fotonya dari server WhatsApp.\n\n"
+                    "*Solusi (Opsional untuk Admin Bot):*\n"
+                    "Jika menggunakan akun WhatsApp biasa (bukan Business), set `WHATSAPP_PLATFORM_TYPE=ANDROID_PHONE` di `.env` lalu hapus sesi lama (`whatsapp_session.sqlite3`) dan scan ulang QR agar bot terdaftar sebagai perangkat pendamping Android.",
+                    message
+                )
+            else:
+                client.reply_message(
+                    "Gagal: Tidak dapat mengunduh media 1x lihat tersebut.\n"
+                    "Penyebab: Media tidak ditemukan di memori server atau tautan unduhan WhatsApp telah kedaluwarsa."
+                    + diag_str,
+                    message
+                )
             return
+
+        # Deteksi tipe media dari magic bytes jika media_type belum diketahui
+        if not media_type and media_bytes:
+            if media_bytes.startswith(b"\xff\xd8\xff") or media_bytes.startswith(b"\x89PNG\r\n\x1a\n") or (media_bytes[:4] == b"RIFF" and media_bytes[8:12] == b"WEBP") or media_bytes[:3] == b"GIF":
+                media_type = "image"
+            elif len(media_bytes) > 12 and (media_bytes[4:8] == b"ftyp" or media_bytes.startswith(b"\x1a\x45\xdf\xa3")):
+                media_type = "video"
+            elif media_bytes.startswith(b"OggS") or media_bytes.startswith(b"ID3"):
+                media_type = "audio"
 
         # Simpan ke VIEWONCE_CACHE_DIR untuk request berikutnya jika bukan thumbnail preview
         if stanza_id and media_bytes and not is_thumbnail_preview:
@@ -7322,6 +7418,15 @@ def on_message(client: NewClient, message: MessageEv):
                 if not os.path.exists(dat_path):
                     with open(dat_path, "wb") as f:
                         f.write(media_bytes)
+                if not os.path.exists(meta_path):
+                    with open(meta_path, "w", encoding="utf-8") as f:
+                        json.dump({
+                            "id": stanza_id,
+                            "type": media_type or "image",
+                            "caption": caption or "",
+                            "chat_jid": chat_jid_str,
+                            "timestamp": time.time()
+                        }, f)
             except Exception:
                 pass
 
@@ -7332,11 +7437,10 @@ def on_message(client: NewClient, message: MessageEv):
                 preview_note = (
                     f"*[MEDIA 1X LIHAT (PREVIEW)]*\n"
                     f"{caption + chr(10) + chr(10) if caption else ''}"
-                    f"_(Catatan: Pesan 1x lihat ini dikirim saat bot belum aktif atau tautan server WhatsApp sudah kedaluwarsa. Di atas adalah gambar preview yang berhasil diselamatkan dari WhatsApp.)_"
+                    f"_(Catatan: Pesan 1x lihat ini ditahan server WhatsApp untuk perangkat tertaut. Gambar di atas adalah preview resolusi rendah yang tersisa di pesan.)_"
                 )
                 msg_to_send = client.build_image_message(file=media_bytes, caption=preview_note.strip(), quoted=message)
             else:
-                # Deteksi tipe media jika belum terdefinisi
                 if target_unwrapped:
                     if target_unwrapped.HasField('imageMessage'):
                         media_type = "image"
