@@ -54,6 +54,8 @@ from bs4 import BeautifulSoup
 from neonize.client import NewClient, ParticipantChange, JID
 from neonize.events import ConnectedEv, MessageEv, GroupInfoEv
 import hashlib
+import base64
+import struct
 from neonize.utils.enum import ChatPresence, ChatPresenceMedia, MediaType, VoteType, Presence, MediaTypeToMMS
 from neonize.ext.interactive_message import ButtonMessage
 import waE2E.WAWebProtobufsE2E_pb2 as pb
@@ -1070,56 +1072,9 @@ def convert_media_to_sticker(media_bytes: bytes, packname: str = "SunKSenK Bot",
         pass
 
     # 2. Coba menggunakan FFmpeg (untuk video MP4/WebM atau GIF kompleks)
-    in_file = None
-    out_file = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
-            tf.write(media_bytes)
-            in_file = tf.name
-        out_file = in_file + ".webp"
-
-        cmd = [
-            "ffmpeg", "-y", "-i", in_file,
-            "-t", "6",
-            "-vf", "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000,fps=15",
-            "-c:v", "libwebp",
-            "-lossless", "0",
-            "-q:v", "45",
-            "-loop", "0",
-            "-an", "-vsync", "0",
-            out_file
-        ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-        if os.path.exists(out_file) and os.path.getsize(out_file) > 0:
-            with open(out_file, "rb") as rf:
-                raw_webp = rf.read()
-            # Coba tambahkan EXIF metadata stiker menggunakan Pillow
-            try:
-                anim_img = Image.open(io.BytesIO(raw_webp))
-                frames_out = [f.copy() for f in ImageSequence.Iterator(anim_img)]
-                dur = anim_img.info.get('duration', 66)
-                buf_exif = io.BytesIO()
-                frames_out[0].save(
-                    buf_exif,
-                    format='WEBP',
-                    save_all=True,
-                    append_images=frames_out[1:],
-                    duration=dur,
-                    loop=0,
-                    exif=add_exif(author, packname)
-                )
-                return buf_exif.getvalue(), True
-            except Exception:
-                return raw_webp, True
-    except Exception as e:
-        logging.error(f"Gagal konversi stiker video via FFmpeg: {e}")
-    finally:
-        for p in [in_file, out_file]:
-            if p and os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
+    webp_data = convert_video_to_sticker_webp(media_bytes, max_duration=6, max_bytes=490000, packname=packname, author=author)
+    if webp_data:
+        return webp_data, True
 
     return None, False
 
@@ -1168,9 +1123,255 @@ def handle_sticker_command(client: NewClient, message: MessageEv):
         client.reply_message(f"Gagal: Gagal membuat stiker. Detail: {e}", message)
 
 
+def _webp_make_chunk(fourcc: bytes, data: bytes) -> bytes:
+    """Membuat satu chunk RIFF WebP dengan padding genap."""
+    pad = b"\x00" if (len(data) & 1) else b""
+    return fourcc + struct.pack("<I", len(data)) + data + pad
+
+
+def _webp_read_chunks(webp_bytes: bytes) -> list[tuple[bytes, bytes]]:
+    """Membaca daftar chunk (fourcc, payload) dari kontainer RIFF WebP."""
+    if len(webp_bytes) < 12 or webp_bytes[:4] != b"RIFF" or webp_bytes[8:12] != b"WEBP":
+        raise ValueError("Invalid WebP RIFF container")
+    chunks = []
+    offset = 12
+    total = len(webp_bytes)
+    while offset + 8 <= total:
+        fourcc = webp_bytes[offset:offset + 4]
+        size = struct.unpack("<I", webp_bytes[offset + 4:offset + 8])[0]
+        data_end = offset + 8 + size
+        if data_end > total:
+            raise ValueError(f"Truncated WebP chunk {fourcc!r}")
+        chunks.append((fourcc, webp_bytes[offset + 8:data_end]))
+        offset = data_end + (size & 1)
+    return chunks
+
+
+def _webp_infer_dimensions(chunks: list[tuple[bytes, bytes]]) -> tuple[int, int]:
+    """Menentukan dimensi (width, height) dari chunk VP8X/VP8L/VP8."""
+    for fourcc, data in chunks:
+        if fourcc == b"VP8X" and len(data) >= 10:
+            w = (data[4] | (data[5] << 8) | (data[6] << 16)) + 1
+            h = (data[7] | (data[8] << 8) | (data[9] << 16)) + 1
+            return w, h
+    for fourcc, data in chunks:
+        if fourcc == b"VP8L" and len(data) >= 5 and data[0] == 0x2F:
+            bits = struct.unpack("<I", data[1:5])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return w, h
+    for fourcc, data in chunks:
+        if fourcc == b"VP8 " and len(data) >= 10 and data[3:6] == b"\x9d\x01\x2a":
+            w = struct.unpack("<H", data[6:8])[0] & 0x3FFF
+            h = struct.unpack("<H", data[8:10])[0] & 0x3FFF
+            return w, h
+    return 512, 512
+
+
+def _build_whatsapp_exif_chunk(
+    packname: str = "SunKSenK Bot",
+    publisher: str = "Toram Online WA Bot",
+    emojis: list[str] | None = None,
+    sound_sha256: str | None = None
+) -> bytes:
+    """Membangun payload TIFF Big-Endian dengan tag 0x5741 ('WA') dan metadata JSON (termasuk sound-sha256)."""
+    digest = hashlib.sha256(f"wa-sound-sticker|{packname}|{publisher}".encode("utf-8")).hexdigest()
+    pack_id = f"{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}"
+    meta = {
+        "sticker-pack-id": pack_id,
+        "sticker-pack-name": (packname or "SunKSenK Bot")[:128],
+        "sticker-pack-publisher": (publisher or "Toram Online WA Bot")[:128],
+        "emojis": emojis if emojis else (["🔊"] if sound_sha256 else ["✨"]),
+    }
+    if sound_sha256:
+        meta["sound-sha256"] = sound_sha256
+    json_bytes = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    # Big-endian TIFF ("MM\0*") + 1 IFD0 entry: tag 0x5741 ("WA"), UNDEFINED (7), count, offset 26
+    header = struct.pack(">4sIHHHIII", b"MM\x00*", 8, 1, 0x5741, 7, len(json_bytes), 26, 0)
+    return header + json_bytes
+
+
+def _inject_whatsapp_exif_to_webp(
+    webp_bytes: bytes,
+    packname: str = "SunKSenK Bot",
+    publisher: str = "Toram Online WA Bot",
+    emojis: list[str] | None = None,
+    sound_sha256: str | None = None,
+    force_anim_ms: int = 0
+) -> tuple[bytes, int, int]:
+    """
+    Menyuntikkan chunk EXIF 0x5741 (serta ANIM/ANMF 1-frame bila gambar statis dijadikan sound sticker)
+    ke dalam file RIFF WebP tanpa re-encode ulang piksel. Mengembalikan (webp_bytes, width, height).
+    """
+    chunks = _webp_read_chunks(webp_bytes)
+    exif_bytes = _build_whatsapp_exif_chunk(packname, publisher, emojis=emojis, sound_sha256=sound_sha256)
+    width, height = _webp_infer_dimensions(chunks)
+
+    has_anim = any(f == b"ANIM" for f, _ in chunks) and any(f == b"ANMF" for f, _ in chunks)
+    vp8x_data = next((d for f, d in chunks if f == b"VP8X"), None)
+    has_alpha = bool(
+        (vp8x_data and (vp8x_data[0] & 0x10))
+        or any(f in (b"ALPH", b"VP8L") for f, _ in chunks)
+    )
+
+    def _u24le(val: int) -> bytes:
+        return struct.pack("<I", val)[:3]
+
+    out_chunks = []
+    if has_anim:
+        xmp_chunks = [(f, d) for f, d in chunks if f == b"XMP "]
+        filtered = [(f, d) for f, d in chunks if f not in (b"EXIF", b"VP8X", b"XMP ")]
+        old_flags = vp8x_data[0] if vp8x_data else 0
+        flags = old_flags | 0x02 | 0x08 | (0x10 if has_alpha else 0)
+        vp8x = bytes([flags, 0, 0, 0]) + _u24le(width - 1) + _u24le(height - 1)
+        out_chunks.append(_webp_make_chunk(b"VP8X", vp8x))
+        for f, d in filtered:
+            out_chunks.append(_webp_make_chunk(f, d))
+        out_chunks.append(_webp_make_chunk(b"EXIF", exif_bytes))
+        for f, d in xmp_chunks:
+            out_chunks.append(_webp_make_chunk(f, d))
+    else:
+        frame_chunks = [(f, d) for f, d in chunks if f in (b"ALPH", b"VP8 ", b"VP8L")]
+        if not any(f in (b"VP8 ", b"VP8L") for f, _ in frame_chunks):
+            raise ValueError("WebP contains no image bitstream")
+        frame_payload = b"".join(_webp_make_chunk(f, d) for f, d in frame_chunks)
+        if force_anim_ms > 0:
+            flags = 0x02 | 0x08 | (0x10 if has_alpha else 0)
+            vp8x = bytes([flags, 0, 0, 0]) + _u24le(width - 1) + _u24le(height - 1)
+            anim = b"\x00" * 6
+            dur_clamped = max(100, min(0xFFFFFF, int(round(force_anim_ms))))
+            anmf_hdr = (
+                _u24le(0) + _u24le(0) +
+                _u24le(width - 1) + _u24le(height - 1) +
+                _u24le(dur_clamped) + bytes([0x02])
+            )
+            out_chunks.append(_webp_make_chunk(b"VP8X", vp8x))
+            out_chunks.append(_webp_make_chunk(b"ANIM", anim))
+            out_chunks.append(_webp_make_chunk(b"ANMF", anmf_hdr + frame_payload))
+            out_chunks.append(_webp_make_chunk(b"EXIF", exif_bytes))
+        else:
+            flags = 0x08 | (0x10 if has_alpha else 0)
+            vp8x = bytes([flags, 0, 0, 0]) + _u24le(width - 1) + _u24le(height - 1)
+            out_chunks.append(_webp_make_chunk(b"VP8X", vp8x))
+            out_chunks.append(frame_payload)
+            out_chunks.append(_webp_make_chunk(b"EXIF", exif_bytes))
+
+    body = b"".join(out_chunks)
+    riff = b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WEBP"
+    return riff + body, width, height
+
+
+def _probe_media_duration(file_path: str) -> float:
+    """Mengukur durasi media (detik) menggunakan ffprobe bila tersedia."""
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                file_path
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=10
+        ).decode("utf-8", errors="ignore").strip()
+        val = float(out)
+        if val > 0:
+            return val
+    except Exception:
+        pass
+    return 0.0
+
+
+def convert_video_to_sticker_webp(
+    video_bytes: bytes,
+    max_duration: int = 8,
+    max_bytes: int = 950000,
+    packname: str = "SunKSenK Bot",
+    author: str = "Toram Online WA Bot"
+) -> bytes | None:
+    """
+    Mengonversi video/GIF MP4 menjadi stiker animasi WebP berukuran <= max_bytes
+    menggunakan libwebp_anim (atau libwebp fallback) dan preset adaptif.
+    """
+    if not video_bytes:
+        return None
+    in_file = None
+    out_file = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+            tf.write(video_bytes)
+            in_file = tf.name
+        out_file = in_file + ".webp"
+
+        src_dur = _probe_media_duration(in_file)
+        target_dur = min(float(max_duration), src_dur) if src_dur > 0 else float(max_duration)
+        target_dur = max(0.5, target_dur)
+
+        presets = [
+            (512, 15, 70),
+            (512, 12, 50),
+            (384, 12, 45),
+            (320, 10, 38),
+            (256, 8, 28),
+        ]
+        last_valid = None
+        for side, fps, q in presets:
+            vf = (
+                f"fps={fps},scale={side}:{side}:force_original_aspect_ratio=decrease,"
+                f"pad={side}:{side}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=rgba"
+            )
+            for codec in ("libwebp_anim", "libwebp"):
+                if os.path.exists(out_file):
+                    try:
+                        os.remove(out_file)
+                    except Exception:
+                        pass
+                cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", in_file,
+                    "-t", f"{target_dur:.3f}",
+                    "-an",
+                    "-vf", vf,
+                    "-c:v", codec,
+                    "-loop", "0",
+                    "-q:v", str(q),
+                    out_file
+                ]
+                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+                if res.returncode == 0 and os.path.exists(out_file) and os.path.getsize(out_file) > 0:
+                    break
+
+            if not os.path.exists(out_file) or os.path.getsize(out_file) == 0:
+                continue
+
+            with open(out_file, "rb") as rf:
+                raw_webp = rf.read()
+            try:
+                injected, _, _ = _inject_whatsapp_exif_to_webp(raw_webp, packname=packname, publisher=author)
+            except Exception:
+                injected = raw_webp
+
+            last_valid = injected
+            if len(injected) <= max_bytes:
+                return injected
+
+        return last_valid
+    except Exception as e:
+        logging.error(f"Gagal konversi stiker video via FFmpeg: {e}")
+        return None
+    finally:
+        for p in [in_file, out_file]:
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+
 def convert_to_whatsapp_ogg(audio_bytes: bytes, max_duration: int = 10) -> tuple[bytes | None, int]:
     """
-    Mengonversi audio (mp3, wav, m4a, ogg, ptt) menjadi format WhatsApp OGG Opus mono 48kHz.
+    Mengonversi audio (mp3, wav, m4a, ogg, ptt, atau video track) menjadi format WhatsApp OGG Opus mono 48kHz.
     Mengembalikan (ogg_bytes, duration_seconds).
     """
     if not audio_bytes:
@@ -1183,22 +1384,38 @@ def convert_to_whatsapp_ogg(audio_bytes: bytes, max_duration: int = 10) -> tuple
             in_file = tf.name
         out_file = in_file + ".ogg"
 
-        cmd = [
-            "ffmpeg", "-y", "-i", in_file,
-            "-t", str(max_duration),
-            "-vn",
-            "-c:a", "libopus",
-            "-b:a", "48k",
-            "-ar", "48000",
-            "-ac", "1",
-            out_file
-        ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-        if os.path.exists(out_file) and os.path.getsize(out_file) > 100:
-            with open(out_file, "rb") as rf:
-                ogg_data = rf.read()
-            dur = max(1, min(max_duration, int(len(ogg_data) / 6000)))
-            return ogg_data, dur
+        src_dur = _probe_media_duration(in_file)
+        target_dur = min(float(max_duration), src_dur) if src_dur > 0 else float(max_duration)
+        target_dur = max(0.3, target_dur)
+
+        for bitrate in ("32k", "24k", "16k", "12k"):
+            if os.path.exists(out_file):
+                try:
+                    os.remove(out_file)
+                except Exception:
+                    pass
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", in_file,
+                "-t", f"{target_dur:.3f}",
+                "-vn", "-map", "0:a:0",
+                "-af", "afade=t=in:st=0:d=0.008",
+                "-ar", "48000",
+                "-ac", "1",
+                "-c:a", "libopus",
+                "-b:a", bitrate,
+                "-vbr", "on",
+                "-f", "ogg",
+                out_file
+            ]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+            if os.path.exists(out_file) and os.path.getsize(out_file) > 100:
+                with open(out_file, "rb") as rf:
+                    ogg_data = rf.read()
+                if len(ogg_data) <= 950000 or bitrate == "12k":
+                    actual_dur = _probe_media_duration(out_file) or target_dur
+                    dur_sec = max(1, min(max_duration, int(round(actual_dur))))
+                    return ogg_data, dur_sec
     except Exception as e:
         logging.error(f"Error convert_to_whatsapp_ogg: {e}")
     finally:
@@ -1211,9 +1428,24 @@ def convert_to_whatsapp_ogg(audio_bytes: bytes, max_duration: int = 10) -> tuple
     return None, 0
 
 
-def send_sound_sticker(client: NewClient, chat_jid, webp_bytes: bytes, ogg_bytes: bytes, duration: int = 3, quoted_msg: pb.Message = None):
-    """Mengunggah dan mengirimkan Sound Sticker (Stiker Bersuara) ke chat WhatsApp"""
-    upload_sticker = client.upload(webp_bytes, MediaType.MediaImage)
+def send_sound_sticker(client: NewClient, chat_jid, webp_bytes: bytes, ogg_bytes: bytes, duration: int = 3, quoted_ev: MessageEv = None):
+    """
+    Mengunggah dan mengirimkan Native WhatsApp Sound Sticker (audioStickerMessage / field 134):
+    - Menyuntikkan metadata EXIF 0x5741 berisi 'sound-sha256' (base64 SHA-256 OGG) & memastikan WebP bertipe animasi.
+    - Membungkus StickerMessage (lengkap dengan width, height, emojis, audioMessage) di dalam audioStickerMessage.
+    """
+    sound_sha256 = base64.b64encode(hashlib.sha256(ogg_bytes).digest()).decode("ascii")
+    dur_sec = max(1, int(duration))
+    final_webp, width, height = _inject_whatsapp_exif_to_webp(
+        webp_bytes,
+        packname="SunKSenK Sound Sticker",
+        publisher="Toram Online WA Bot",
+        emojis=["🔊"],
+        sound_sha256=sound_sha256,
+        force_anim_ms=max(1000, dur_sec * 1000)
+    )
+
+    upload_sticker = client.upload(final_webp, MediaType.MediaImage)
     upload_audio = client.upload(ogg_bytes, MediaType.MediaAudio)
 
     sticker_pb = pb.StickerMessage(
@@ -1224,7 +1456,12 @@ def send_sound_sticker(client: NewClient, chat_jid, webp_bytes: bytes, ogg_bytes
         fileSHA256=upload_sticker.FileSHA256,
         mediaKey=upload_sticker.MediaKey,
         mimetype="image/webp",
+        width=width,
+        height=height,
         isAnimated=True,
+        stickerSentTS=int(time.time() * 1000),
+        premium=0,
+        emojis="🔊",
         audioMessage=pb.AudioMessage(
             URL=upload_audio.url,
             directPath=upload_audio.DirectPath,
@@ -1233,18 +1470,22 @@ def send_sound_sticker(client: NewClient, chat_jid, webp_bytes: bytes, ogg_bytes
             fileSHA256=upload_audio.FileSHA256,
             mediaKey=upload_audio.MediaKey,
             mimetype="audio/ogg; codecs=opus",
-            seconds=max(1, int(duration)),
+            seconds=dur_sec,
             PTT=False
         )
     )
 
-    out_msg = pb.Message(stickerMessage=sticker_pb)
-    if quoted_msg:
+    if quoted_ev is not None:
         try:
-            out_msg.stickerMessage.contextInfo.CopyFrom(client._make_quoted_message(quoted_msg))
-        except Exception:
-            pass
+            sticker_pb.contextInfo.CopyFrom(client._make_quoted_message(quoted_ev))
+        except Exception as qe:
+            logging.debug(f"Gagal set quoted contextInfo pada sound sticker: {qe}")
 
+    out_msg = pb.Message(
+        audioStickerMessage=pb.FutureProofMessage(
+            message=pb.Message(stickerMessage=sticker_pb)
+        )
+    )
     client.send_message(chat_jid, out_msg)
 
 
@@ -1319,7 +1560,7 @@ def handle_sound_sticker_session(client: NewClient, message: MessageEv, session_
 
             webp_bytes = session["webp_bytes"]
             chat_jid = message.Info.MessageSource.Chat
-            send_sound_sticker(client, chat_jid, webp_bytes, ogg_bytes, duration, message.Message)
+            send_sound_sticker(client, chat_jid, webp_bytes, ogg_bytes, duration, message)
             SOUND_STICKER_SESSIONS.pop(session_key, None)
             return True
         except Exception as e:
@@ -1349,7 +1590,7 @@ def handle_sound_sticker_session(client: NewClient, message: MessageEv, session_
             ogg_bytes = session["ogg_bytes"]
             duration = session.get("duration", 3)
             chat_jid = message.Info.MessageSource.Chat
-            send_sound_sticker(client, chat_jid, webp_bytes, ogg_bytes, duration, message.Message)
+            send_sound_sticker(client, chat_jid, webp_bytes, ogg_bytes, duration, message)
             SOUND_STICKER_SESSIONS.pop(session_key, None)
             return True
         except Exception as e:
@@ -1418,83 +1659,37 @@ def handle_sound_sticker_command(client: NewClient, message: MessageEv):
 
         # Case 2: Target adalah Video
         if media_hint == "video" or target_msg.HasField("videoMessage"):
-            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
-                tf.write(media_bytes)
-                in_video = tf.name
-            out_webp = in_video + ".webp"
-            out_ogg = in_video + ".ogg"
-            try:
-                # Cek apakah video memiliki audio
-                cmd_audio = [
-                    "ffmpeg", "-y", "-i", in_video,
-                    "-t", "6", "-vn", "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1",
-                    out_ogg
-                ]
-                subprocess.run(cmd_audio, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-                has_audio = os.path.exists(out_ogg) and os.path.getsize(out_ogg) > 200
+            ogg_bytes, duration = convert_to_whatsapp_ogg(media_bytes, max_duration=10)
+            webp_bytes = convert_video_to_sticker_webp(
+                media_bytes,
+                max_duration=10 if ogg_bytes else 6,
+                max_bytes=950000 if ogg_bytes else 490000,
+                packname="SunKSenK Sound Sticker",
+                author="Toram Online WA Bot"
+            )
+            if not webp_bytes:
+                client.reply_message("Gagal mengonversi video menjadi stiker animasi.", message)
+                return
 
-                cmd_webp = [
-                    "ffmpeg", "-y", "-i", in_video,
-                    "-t", "6",
-                    "-vf", "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000,fps=15",
-                    "-c:v", "libwebp", "-lossless", "0", "-q:v", "45", "-loop", "0", "-an", "-vsync", "0",
-                    out_webp
-                ]
-                subprocess.run(cmd_webp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-
-                if not os.path.exists(out_webp) or os.path.getsize(out_webp) == 0:
-                    client.reply_message("Gagal mengonversi video menjadi stiker animasi.", message)
-                    return
-
-                with open(out_webp, "rb") as wf:
-                    webp_bytes = wf.read()
-
-                # Tambahkan EXIF metadata
-                try:
-                    anim_img = Image.open(io.BytesIO(webp_bytes))
-                    frames_out = [f.copy() for f in ImageSequence.Iterator(anim_img)]
-                    dur = anim_img.info.get('duration', 66)
-                    buf_exif = io.BytesIO()
-                    frames_out[0].save(
-                        buf_exif,
-                        format='WEBP',
-                        save_all=True,
-                        append_images=frames_out[1:],
-                        duration=dur,
-                        loop=0,
-                        exif=add_exif("Toram Online WA Bot", "SunKSenK Sound Sticker")
-                    )
-                    webp_bytes = buf_exif.getvalue()
-                except Exception:
-                    pass
-
-                if has_audio:
-                    # Video memiliki audio asli -> langsung kirim stiker bersuara!
-                    with open(out_ogg, "rb") as af:
-                        ogg_bytes = af.read()
-                    duration = max(1, min(6, int(len(ogg_bytes) / 6000)))
-                    send_sound_sticker(client, chat_jid, webp_bytes, ogg_bytes, duration, message.Message)
-                    return
-                else:
-                    # Video tidak memiliki audio (misal GIF bisu) -> Simpan visual dan minta audio!
-                    SOUND_STICKER_SESSIONS[session_key] = {
-                        "mode": "waiting_audio",
-                        "webp_bytes": webp_bytes,
-                        "is_animated": True,
-                        "timestamp": time.time()
-                    }
-                    client.reply_message(
-                        "Visual GIF / Video berhasil disimpan!\n\n"
-                        "Karena GIF ini tidak memiliki suara asli, sekarang silakan *kirim* atau *balas* pesan suara (Voice Note/VN) atau Audio (maks 10 detik) yang ingin dijadikan suaranya.\n\n"
-                        "_(Ketik `,batal` untuk membatalkan sesi ini)_",
-                        message
-                    )
-                    return
-            finally:
-                for p in [in_video, out_webp, out_ogg]:
-                    if p and os.path.exists(p):
-                        try: os.remove(p)
-                        except Exception: pass
+            if ogg_bytes:
+                # Video memiliki audio asli -> langsung kirim stiker bersuara!
+                send_sound_sticker(client, chat_jid, webp_bytes, ogg_bytes, duration, message)
+                return
+            else:
+                # Video tidak memiliki audio (misal GIF bisu) -> Simpan visual dan minta audio!
+                SOUND_STICKER_SESSIONS[session_key] = {
+                    "mode": "waiting_audio",
+                    "webp_bytes": webp_bytes,
+                    "is_animated": True,
+                    "timestamp": time.time()
+                }
+                client.reply_message(
+                    "Visual GIF / Video berhasil disimpan!\n\n"
+                    "Karena GIF ini tidak memiliki suara asli, sekarang silakan *kirim* atau *balas* pesan suara (Voice Note/VN) atau Audio (maks 10 detik) yang ingin dijadikan suaranya.\n\n"
+                    "_(Ketik `,batal` untuk membatalkan sesi ini)_",
+                    message
+                )
+                return
 
         # Case 3: Target adalah Gambar / GIF (Pillow) / Stiker
         webp_bytes, is_anim = convert_media_to_sticker(media_bytes, packname="SunKSenK Bot", author="Toram Online WA Bot")
