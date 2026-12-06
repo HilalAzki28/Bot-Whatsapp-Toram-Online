@@ -110,8 +110,24 @@ def get_owner_numbers() -> set:
 VIP_WAIFU_FILE = os.path.join(DATA_DIR, "vip_waifu_numbers.json")
 DEFAULT_VIP_WAIFU_NUMBERS = {
     "6287828697399", "087828697399", "205479875735664",
-    "274251395375109", "6281291678454", "081291678454"
+    "274251395375109", "6281291678454", "081291678454",
+    "821059200341", "01059200341"
 }
+
+def _is_vip_waifu_user(message: MessageEv, is_owner: bool, sender_user: str, clean_sender: str) -> bool:
+    """Cek apakah pengirim adalah owner atau terdaftar di VIP waifu/husbu (termasuk SenderAlt untuk akun @lid)."""
+    if is_owner:
+        return True
+    vip_waifu_set = get_vip_waifu_numbers()
+    if clean_sender in vip_waifu_set or sender_user in vip_waifu_set:
+        return True
+    src = getattr(getattr(message, "Info", None), "MessageSource", None)
+    sender_alt = src.SenderAlt.User if (src and src.SenderAlt and src.SenderAlt.User) else ""
+    if sender_alt:
+        clean_alt = sender_alt.split('.')[0].split(':')[0].split('@')[0]
+        if clean_alt in vip_waifu_set or sender_alt in vip_waifu_set:
+            return True
+    return False
 
 def get_vip_waifu_numbers() -> set:
     vips = set(DEFAULT_VIP_WAIFU_NUMBERS)
@@ -6337,8 +6353,7 @@ def on_message(client: NewClient, message: MessageEv):
             
         sender_jid_str = f"{sender_user}@{sender_server}"
         clean_sender = sender_user.split('.')[0].split(':')[0].split('@')[0]
-        vip_waifu_set = get_vip_waifu_numbers()
-        is_unlimited_user = is_owner or (clean_sender in vip_waifu_set) or (sender_user in vip_waifu_set)
+        is_unlimited_user = _is_vip_waifu_user(message, is_owner, sender_user, clean_sender)
         
         print(f"DEBUG ,waifu: sender_user={sender_user}, clean_sender={clean_sender}, is_unlimited={is_unlimited_user}")
         
@@ -6381,8 +6396,7 @@ def on_message(client: NewClient, message: MessageEv):
             
         sender_jid_str = f"{sender_user}@{sender_server}"
         clean_sender = sender_user.split('.')[0].split(':')[0].split('@')[0]
-        vip_waifu_set = get_vip_waifu_numbers()
-        is_unlimited_user = is_owner or (clean_sender in vip_waifu_set) or (sender_user in vip_waifu_set)
+        is_unlimited_user = _is_vip_waifu_user(message, is_owner, sender_user, clean_sender)
         
         print(f"DEBUG ,husbu: sender_user={sender_user}, clean_sender={clean_sender}, is_unlimited={is_unlimited_user}")
         
