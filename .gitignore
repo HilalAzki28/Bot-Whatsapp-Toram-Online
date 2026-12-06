@@ -11,6 +11,7 @@ whatsapp_qr.png
 
 # Environment & Virtual Environments
 .env
+data/.env*
 .venv/
 env/
 venv/

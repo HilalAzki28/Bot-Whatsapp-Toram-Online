@@ -841,25 +841,115 @@ def keepalive_presence_worker():
 presence_worker = threading.Thread(target=keepalive_presence_worker, daemon=True)
 presence_worker.start()
 
-# --- GEMINI AI INTEGRATION WITH AUTOMATIC MODEL FALLBACK ---
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+# --- GEMINI AI INTEGRATION WITH AUTOMATIC MODEL DISCOVERY & FALLBACK ---
+def _load_dotenv_file():
+    """Membaca variabel dari file .env di root project atau folder data/ (bila ada) tanpa dependensi eksternal."""
+    for env_path in (os.path.join(PROJECT_ROOT, ".env"), os.path.join(DATA_DIR, ".env")):
+        if os.path.exists(env_path):
+            try:
+                with open(env_path, "r", encoding="utf-8") as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        k, v = line.split("=", 1)
+                        k = k.strip()
+                        v = v.strip().strip('"').strip("'")
+                        if k and k not in os.environ:
+                            os.environ[k] = v
+            except Exception as e:
+                logging.debug(f"Gagal membaca {env_path}: {e}")
 
-GEMINI_MODELS = [
+_load_dotenv_file()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+
+GEMINI_BASE_MODELS = [
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-1.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
+    "gemini-flash-latest",
+    "gemini-4-hydrogen",
     "gemini-3.5-flash",
     "gemini-3.6-flash",
     "gemini-3.7-flash",
     "gemini-3.8-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-3-flash",
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-omni-flash-preview",
+    "gemini-omni-1.1-flash",
+    "gemini-omni-1.2-flash",
+    "gemini-3.1-pro-preview",
+    "gemini-3.1-pro-preview-customtools",
+    "gemini-pro-latest",
     "gemini-robotics-er-2-preview",
-    "gemini-1.5-flash-8b"
+    "gemma-4-26b-a4b-it",
+    "gemma-4-31b-it",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash"
 ]
 
+GEMINI_MODELS = list(GEMINI_BASE_MODELS)
+GEMINI_MODEL_COOLDOWNS = {}  # model_name -> timestamp kapan bisa dicoba lagi
+GEMINI_LAST_DISCOVERY = 0.0
+GEMINI_LOCK = threading.Lock()
+_GEMINI_SKIP_KEYWORDS = (
+    "tts", "image", "nano-banana", "lyria", "transcribe",
+    "computer-use", "deep-research", "antigravity", "embedding", "aqa"
+)
+
+def _refresh_gemini_models(force: bool = False):
+    """Mengambil daftar seluruh model teks Gemini aktif dari API secara berkala."""
+    global GEMINI_MODELS, GEMINI_LAST_DISCOVERY
+    now = time.time()
+    if not force and (now - GEMINI_LAST_DISCOVERY < 21600):
+        return
+    if not GEMINI_API_KEY:
+        return
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+        req = urllib.request.Request(url, method="GET")
+        context = ssl._create_unverified_context()
+        with urllib.request.urlopen(req, context=context, timeout=8) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                discovered = []
+                for m in data.get("models", []):
+                    methods = m.get("supportedGenerationMethods") or []
+                    if "generateContent" not in methods:
+                        continue
+                    mname = str(m.get("name", "")).replace("models/", "").strip()
+                    if not mname:
+                        continue
+                    low = mname.lower()
+                    if any(k in low for k in _GEMINI_SKIP_KEYWORDS):
+                        continue
+                    discovered.append(mname)
+                if discovered:
+                    with GEMINI_LOCK:
+                        # Pertahankan prioritas dari GEMINI_BASE_MODELS yang masih ada di API, lalu tambahkan model baru
+                        disc_set = set(discovered)
+                        merged = [m for m in GEMINI_BASE_MODELS if m in disc_set]
+                        for m in discovered:
+                            if m not in merged:
+                                merged.append(m)
+                        if merged:
+                            GEMINI_MODELS = merged
+                        GEMINI_LAST_DISCOVERY = now
+                        logging.info(f"Daftar model Gemini diperbarui ({len(GEMINI_MODELS)} model aktif).")
+    except Exception as e:
+        logging.debug(f"Gagal auto-discover model Gemini: {e}")
+
 def ask_gemini_with_fallback(prompt: str) -> str:
+    if not GEMINI_API_KEY:
+        return "Gagal: API key Gemini belum dikonfigurasi."
+
+    _refresh_gemini_models()
+
     headers = {"Content-Type": "application/json"}
     payload = json.dumps({
         "contents": [
@@ -871,31 +961,63 @@ def ask_gemini_with_fallback(prompt: str) -> str:
         ]
     }).encode("utf-8")
 
-    last_error = ""
+    now = time.time()
+    with GEMINI_LOCK:
+        all_models = list(GEMINI_MODELS)
+        active_models = [m for m in all_models if GEMINI_MODEL_COOLDOWNS.get(m, 0) <= now]
+        # Jika semua model non-404 sedang cooldown, reset cooldown sementara (kecuali yang 404 permanen)
+        if not active_models:
+            for k in list(GEMINI_MODEL_COOLDOWNS.keys()):
+                if GEMINI_MODEL_COOLDOWNS[k] - now < 3600:
+                    GEMINI_MODEL_COOLDOWNS.pop(k, None)
+            active_models = [m for m in all_models if GEMINI_MODEL_COOLDOWNS.get(m, 0) <= now]
+        if not active_models:
+            GEMINI_MODEL_COOLDOWNS.clear()
+            active_models = all_models
 
-    for model in GEMINI_MODELS:
+    last_error = ""
+    for model in active_models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
         try:
             req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
             context = ssl._create_unverified_context()
-            with urllib.request.urlopen(req, context=context, timeout=25) as resp:
+            with urllib.request.urlopen(req, context=context, timeout=15) as resp:
                 if resp.status == 200:
                     res_body = json.loads(resp.read().decode("utf-8"))
                     candidates = res_body.get("candidates", [])
                     if candidates:
                         parts = candidates[0].get("content", {}).get("parts", [])
-                        if parts:
-                            text = parts[0].get("text", "").strip()
-                            if text:
-                                logging.info(f"Berhasil merespon menggunakan model Gemini: {model}")
-                                return text
+                        answer_parts = [
+                            p.get("text", "").strip()
+                            for p in parts
+                            if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                        ]
+                        if not answer_parts and parts:
+                            answer_parts = [
+                                p.get("text", "").strip()
+                                for p in parts
+                                if isinstance(p, dict) and p.get("text")
+                            ]
+                        text = "\n".join(x for x in answer_parts if x).strip()
+                        if text:
+                            logging.info(f"Berhasil merespon menggunakan model Gemini: {model}")
+                            return text
         except urllib.error.HTTPError as err:
-            err_msg = err.read().decode('utf-8', errors='ignore')
-            logging.warning(f"Model {model} limit/error {err.code}: {err_msg}")
-            last_error = f"HTTP {err.code}"
+            err_msg = err.read().decode("utf-8", errors="ignore")
+            logging.warning(f"Model {model} limit/error {err.code}: {err_msg[:200]}")
+            last_error = f"HTTP {err.code} ({model})"
+            with GEMINI_LOCK:
+                if err.code == 404:
+                    GEMINI_MODEL_COOLDOWNS[model] = time.time() + 86400  # tidak tersedia -> lewati 24 jam
+                elif err.code == 429:
+                    GEMINI_MODEL_COOLDOWNS[model] = time.time() + 180    # limit habis -> pindah model 3 menit
+                elif err.code in (500, 503):
+                    GEMINI_MODEL_COOLDOWNS[model] = time.time() + 60     # server sibuk -> pindah model 1 menit
         except Exception as err:
             logging.warning(f"Model {model} error: {err}")
-            last_error = str(err)
+            last_error = f"{err} ({model})"
+            with GEMINI_LOCK:
+                GEMINI_MODEL_COOLDOWNS[model] = time.time() + 60
 
     return f"Gagal: Maaf, seluruh model Gemini AI sedang mengalami limit/gangguan saat ini. Detail: {last_error}"
 
@@ -905,8 +1027,15 @@ def handle_gemini_ai_command(client, message, prompt: str):
         client.reply_message(" *Gemini AI Assistant*\n\nFormat Perintah:\n`,ai <pertanyaan>` atau `,gemini <pertanyaan>`\n\nContoh:\n`,ai apa rekomendasi combo dual sword di Toram Online?`", message)
         return
 
-    answer = ask_gemini_with_fallback(prompt)
-    client.reply_message(answer, message)
+    def _worker():
+        try:
+            answer = ask_gemini_with_fallback(prompt)
+            client.reply_message(answer, message)
+        except Exception as e:
+            logging.error(f"Error worker Gemini AI: {e}")
+            client.reply_message(f"Gagal: Terjadi kesalahan saat memproses AI. Detail: {e}", message)
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def find_target_media_message(message: MessageEv) -> tuple[pb.Message | None, str]:

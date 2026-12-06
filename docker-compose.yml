@@ -4,6 +4,8 @@ services:
     container_name: ditdut-wa-bot
     network_mode: "host"
     restart: unless-stopped
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
     volumes:
       # Mount sesi & data agar login WhatsApp dan database tidak hilang
       - ./whatsapp_session.sqlite3:/app/whatsapp_session.sqlite3
