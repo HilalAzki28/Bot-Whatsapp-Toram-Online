@@ -6627,6 +6627,11 @@ def on_message(client: NewClient, message: MessageEv):
         handle_ceksewa_command(client, message, chat_jid_str, args)
         return
 
+    # Command info nomor owner (dapat digunakan kapan saja di grup)
+    if lower_text == ",owner":
+        send_reply_or_message(client, OWNER_TEXT, message)
+        return
+
     # Cek masa aktif sewa grup (Kunci utama: Fitur bot hanya aktif per-grup):
     is_active, exp_str, remaining = check_group_subscription(chat_jid_str)
     if not is_active:
