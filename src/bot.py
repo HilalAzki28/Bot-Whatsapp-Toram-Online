@@ -7163,7 +7163,71 @@ def on_message(client: NewClient, message: MessageEv):
                     client.reply_message(extended_text_msg, message)
             except Exception as e:
                 client.reply_message(f"Gagal: Gagal mengambil informasi anggota grup. Detail: {e}", message)
-        
+
+    elif lower_text in [",rtag", ",randomtag"] or lower_text.startswith(",rtag ") or lower_text.startswith(",randomtag "):
+        if not is_group:
+            client.reply_message("Peringatan: Perintah `,rtag` hanya dapat digunakan di dalam grup obrolan.", message)
+            return
+        prefix_used = ",randomtag" if lower_text.startswith(",randomtag") else ",rtag"
+        raw_arg = msg_text[len(prefix_used):].strip()
+        tag_count = 1
+        custom_msg = raw_arg
+        if raw_arg:
+            parts = raw_arg.split(None, 1)
+            if parts[0].isdigit():
+                tag_count = max(1, min(20, int(parts[0])))
+                custom_msg = parts[1].strip() if len(parts) > 1 else ""
+
+        try:
+            group_data = get_group_members_info(client, chat_jid)
+            jids_list = list(group_data.get('jids', []))
+            if not jids_list:
+                client.reply_message("Gagal: Daftar anggota grup kosong atau gagal dimuat.", message)
+                return
+
+            # Kecualikan akun bot sendiri dari pemilihan acak bila memungkinkan
+            bot_users = set()
+            try:
+                me = client.get_me()
+                if me:
+                    for attr in ("JID", "LID"):
+                        jid_obj = getattr(me, attr, None)
+                        u = getattr(jid_obj, "User", "") if jid_obj else ""
+                        if u:
+                            bot_users.add(u.split('.')[0].split(':')[0].split('@')[0])
+            except Exception:
+                pass
+
+            candidates = [
+                j for j in jids_list
+                if j.split('@')[0].split(':')[0].split('.')[0] not in bot_users
+            ]
+            if not candidates:
+                candidates = jids_list
+
+            actual_count = min(tag_count, len(candidates))
+            selected = random.sample(candidates, actual_count)
+            mention_tags = [f"@{j.split('@')[0].split(':')[0]}" for j in selected]
+
+            if custom_msg:
+                text_to_send = f"{custom_msg}\n\n{' '.join(mention_tags)}"
+            elif actual_count == 1:
+                text_to_send = f"{mention_tags[0]} terpilih secara acak!"
+            else:
+                text_to_send = "*Random Tag:*\n" + "\n".join(
+                    f"{idx}. {tag}" for idx, tag in enumerate(mention_tags, 1)
+                )
+
+            extended_text_msg = pb.ExtendedTextMessage(
+                text=text_to_send,
+                contextInfo=pb.ContextInfo(
+                    mentionedJID=selected
+                )
+            )
+            client.reply_message(extended_text_msg, message)
+        except Exception as e:
+            client.reply_message(f"Gagal: Gagal melakukan random tag. Detail: {e}", message)
+
     elif lower_text == ",kick" or lower_text.startswith(",kick "):
         if not message.Info.MessageSource.IsGroup:
             client.reply_message("Peringatan: Perintah `,kick` hanya dapat digunakan di dalam grup obrolan.", message)

@@ -29,6 +29,7 @@ def get_menu_text(sender_name: str) -> str:
         f"- ,husbu -> random husbu\n"
         f"- ,calc -> kalkulator\n"
         f"- ,a -> hidetag all\n"
+        f"- ,rtag [jumlah] [pesan] -> tag member grup secara acak\n"
         f"- ,kick -> kick member\n"
         f"- ,view -> view viewonce\n"
         f"- ,warn -> warn member\n"
