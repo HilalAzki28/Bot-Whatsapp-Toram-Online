@@ -658,7 +658,7 @@ from db import (
     TRAIT_TRANSLATIONS, format_trait_detail
 )
 import games
-from respon_bot import get_menu_text, ABOUT_TEXT, PING_TEXT, QUOTE_TEXT, MQ_TEXT, TAS_TEXT, SUNK_TEXT, get_pet_menu_text, format_pet_detail, STATLIST_TEXT, get_buff_response, calculate_mq_exp
+from respon_bot import get_menu_text, ABOUT_TEXT, OWNER_TEXT, PING_TEXT, QUOTE_TEXT, MQ_TEXT, TAS_TEXT, SUNK_TEXT, get_pet_menu_text, format_pet_detail, STATLIST_TEXT, get_buff_response, calculate_mq_exp
 
 
 # Atur logging untuk melihat status koneksi dan aktivitas bot

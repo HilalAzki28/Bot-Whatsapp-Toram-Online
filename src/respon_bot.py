@@ -73,7 +73,8 @@ def get_menu_text(sender_name: str) -> str:
         f"- ,nyerah -> menyerah di sesi game aktif\n"
         f"- ,resetskor -> reset skor game grup (khusus admin)\n\n"
         f"==Info Bot==\n"
-        f"- ,cekbot -> cek sisa masa aktif sewa bot di grup\n\n"
+        f"- ,cekbot -> cek sisa masa aktif sewa bot di grup\n"
+        f"- ,owner -> info nomor owner bot\n\n"
         f"Kasih saran langsung tag aja !"
     )
 
@@ -145,6 +146,12 @@ def format_pet_detail(matched_nature: dict) -> str:
 ABOUT_TEXT = (
     "*ditdut toram* untuk memudahkan pencarian informasi toram online!\n\n"
     "Jika request atau keperluan project dll bisa hubungi owner!"
+)
+
+OWNER_TEXT = (
+    "*Owner Bot*\n"
+    "Nomor Owner: 087828697399\n"
+    "https://wa.me/6287828697399"
 )
 
 PING_TEXT = "Pong! "
